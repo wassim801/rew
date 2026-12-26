@@ -13,6 +13,7 @@ import type {
   EditingProfileId,
   HighlightRecord,
   HighlightScoreBreakdown,
+  JumpCutPacing,
   ProjectSourceVideo,
   RemixSegment,
   SceneKeyframe,
@@ -25,9 +26,20 @@ import type {
   TransitionStyle,
   VideoMetadata,
 } from '../../types/studio';
+import {
+  extractDeterministicBriefSignals,
+  findForbiddenTermViolations,
+  sanitizeTextAgainstForbiddenTerms,
+} from '../../utils/briefSignals';
 import { EDITING_PROFILES, findCategoryByIdOrName } from '../categories';
-import { PROJECTS_DIR, resolveSafePath } from '../db';
+import { PROJECTS_DIR, resolveSafePath, store } from '../db';
 import { getGeminiClient, withModelFallback } from '../geminiClient';
+import { enrichHighlightsWithAiCameraFocus } from './cameraDirectorAgent';
+import { buildGrowthFeedbackDirectives } from './productionOrchestratorAgent';
+import {
+  getMeaningfulOverlappingSegments,
+  snapBoundsToTranscriptSentences,
+} from './qualityControlAgent';
 import {
   VALID_THUMBNAIL_STYLES,
   deriveFallbackThumbnailCopy,
@@ -35,6 +47,7 @@ import {
   splitGraphemeEmojis,
 } from './thumbnailAgent';
 import { detectSpeechIntervals } from './transcriptionAgent';
+import { buildHighlightYoutubeIntelligence } from './youtubeIntelligenceAgent';
 
 const execFileAsync = promisify(execFile);
 
@@ -234,10 +247,42 @@ async function polishHighlightAcousticBounds(params: {
   startTime: number;
   endTime: number;
   totalDuration: number;
+  transcript?: TranscriptSegment[];
 }): Promise<{ startTime: number; endTime: number }> {
-  const { projectId, sourcePath, startTime, endTime, totalDuration } = params;
-  const padStart = Math.max(0, Number((startTime - 0.8).toFixed(2)));
-  const padEnd = Math.min(totalDuration, Number((endTime + 0.8).toFixed(2)));
+  const { projectId, sourcePath, startTime, endTime, totalDuration, transcript } = params;
+
+  // Compute strict transcript sentence limits so acoustic trimming never slices into adjacent sentences
+  let minSafeStart = 0;
+  let maxSafeStart = Math.min(endTime - 3, startTime + 0.6);
+  let minSafeEnd = Math.max(startTime + 3, endTime - 0.6);
+  let maxSafeEnd = totalDuration;
+
+  if (transcript && transcript.length > 0) {
+    const sorted = [...transcript].sort((a, b) => a.start - b.start);
+    const ov = getMeaningfulOverlappingSegments(startTime, endTime, sorted);
+    if (ov.length > 0) {
+      const firstSeg = ov[0];
+      const lastSeg = ov[ov.length - 1];
+      const firstIdx = sorted.indexOf(firstSeg);
+      const lastIdx = sorted.indexOf(lastSeg);
+      const prevSeg = firstIdx > 0 ? sorted[firstIdx - 1] : null;
+      const nextSeg = lastIdx >= 0 && lastIdx < sorted.length - 1 ? sorted[lastIdx + 1] : null;
+
+      minSafeStart =
+        prevSeg && prevSeg.end <= firstSeg.start + 0.45 && firstSeg.end - prevSeg.end >= 1.2
+          ? Math.max(0, prevSeg.end)
+          : Math.max(0, firstSeg.start - 0.14);
+      maxSafeStart = Math.max(minSafeStart, Math.min(endTime - 3, firstSeg.start + 0.35));
+      maxSafeEnd =
+        nextSeg && nextSeg.start >= lastSeg.end - 0.45 && nextSeg.start - lastSeg.start >= 1.2
+          ? Math.min(totalDuration, nextSeg.start)
+          : Math.min(totalDuration, lastSeg.end + 0.24);
+      minSafeEnd = Math.min(maxSafeEnd, Math.max(startTime + 3, lastSeg.end - 0.35));
+    }
+  }
+
+  const padStart = Math.max(minSafeStart, Number((startTime - 0.5).toFixed(2)));
+  const padEnd = Math.min(maxSafeEnd, Number((endTime + 0.5).toFixed(2)));
   const sliceDur = Math.max(1, Number((padEnd - padStart).toFixed(2)));
 
   const rendersDir = resolveSafePath(PROJECTS_DIR, projectId, 'renders');
@@ -286,28 +331,25 @@ async function polishHighlightAcousticBounds(params: {
     const relOrigStart = startTime - padStart;
     const relOrigEnd = endTime - padStart;
 
-    // Find first voiced burst overlapping near startTime
     const firstVoiced =
-      intervals.find((iv) => iv.end >= relOrigStart - 0.3 && iv.start <= relOrigStart + 2.5) ??
+      intervals.find((iv) => iv.end >= relOrigStart - 0.2 && iv.start <= relOrigStart + 1.5) ??
       intervals[0];
-    // Find last voiced burst overlapping near endTime
     const reversed = [...intervals].reverse();
     const lastVoiced =
-      reversed.find((iv) => iv.start <= relOrigEnd + 0.3 && iv.end >= relOrigEnd - 2.5) ??
+      reversed.find((iv) => iv.start <= relOrigEnd + 0.2 && iv.end >= relOrigEnd - 1.5) ??
       intervals[intervals.length - 1];
 
     const polishedStart = Math.max(
-      0,
-      Math.min(startTime + 1.5, padStart + firstVoiced.start - 0.16)
+      minSafeStart,
+      Math.min(maxSafeStart, padStart + firstVoiced.start - 0.12)
     );
     const polishedEnd = Math.min(
-      totalDuration,
-      Math.max(polishedStart + 3, padStart + lastVoiced.end + 0.32)
+      maxSafeEnd,
+      Math.max(minSafeEnd, polishedStart + 3, padStart + lastVoiced.end + 0.24)
     );
 
-    // Guard against over-aggressive shifts (>2.5s) vs transcript-verified bounds
-    const finalStart = Math.abs(polishedStart - startTime) <= 2.2 ? polishedStart : startTime;
-    const finalEnd = Math.abs(polishedEnd - endTime) <= 2.2 ? polishedEnd : endTime;
+    const finalStart = Math.abs(polishedStart - startTime) <= 1.5 ? polishedStart : startTime;
+    const finalEnd = Math.abs(polishedEnd - endTime) <= 1.5 ? polishedEnd : endTime;
 
     return {
       startTime: Number(finalStart.toFixed(2)),
@@ -326,6 +368,130 @@ async function polishHighlightAcousticBounds(params: {
   }
 }
 
+function buildStructuredBriefBlock(
+  brief: string | undefined,
+  analysis: ContentAnalysis
+): string {
+  const cleanBrief = brief?.trim() || '';
+  const plan = analysis.briefPlan;
+  const det = extractDeterministicBriefSignals(cleanBrief);
+  const parts: string[] = [];
+
+  if (cleanBrief) {
+    parts.push(`USER CONSIGNE / CAMPAIGN BRIEF (MANDATORY COMPLIANCE):\n"""\n${cleanBrief}\n"""`);
+  }
+  if (analysis.briefInterpretation) {
+    parts.push(`AI Editorial & Compliance Plan: ${analysis.briefInterpretation}`);
+  }
+  if (plan) {
+    if (plan.campaignGoal) parts.push(`- Campaign Goal: ${plan.campaignGoal}`);
+    if (plan.mustShowOnScreen.length > 0) {
+      parts.push(`- MUST SHOW ON SCREEN (verify against visual frames): ${plan.mustShowOnScreen.join('; ')}`);
+    }
+    if (plan.mustIncludeTopics.length > 0) {
+      parts.push(`- Priority Topics / Angles: ${plan.mustIncludeTopics.join('; ')}`);
+    }
+    if (plan.forbiddenRules.length > 0) {
+      parts.push(`- HARD FORBIDDEN RULES (never violate): ${plan.forbiddenRules.join('; ')}`);
+    }
+    if (plan.hookAngles.length > 0) {
+      parts.push(`- Recommended Clip Angles: ${plan.hookAngles.join(' | ')}`);
+    }
+    const ed = plan.editingDirectives;
+    const edHints: string[] = [];
+    if (ed.preferredCropMode && ed.preferredCropMode !== 'auto') edHints.push(`framing=${ed.preferredCropMode}`);
+    if (ed.preferredJumpCutPacing && ed.preferredJumpCutPacing !== 'auto') edHints.push(`jumpCut=${ed.preferredJumpCutPacing}`);
+    if (ed.preferredBgmVibe && ed.preferredBgmVibe !== 'auto') edHints.push(`bgm=${ed.preferredBgmVibe}`);
+    if (ed.preferredSfxMode && ed.preferredSfxMode !== 'auto') edHints.push(`sfx=${ed.preferredSfxMode}`);
+    if (ed.preferredSubtitleStyle && ed.preferredSubtitleStyle !== 'auto') edHints.push(`subtitles=${ed.preferredSubtitleStyle}`);
+    if (ed.targetMinDurationSec || ed.targetMaxDurationSec) {
+      edHints.push(`duration=${ed.targetMinDurationSec ?? 15}s-${ed.targetMaxDurationSec ?? 45}s`);
+    }
+    if (edHints.length > 0) {
+      parts.push(`- Brief Editing Directives: ${edHints.join(', ')}`);
+    }
+  }
+
+  const guardrails: string[] = [];
+  if (det.captionLanguageOverride || plan?.socialTags.captionLanguageOverride) {
+    guardrails.push(
+      `ALL titles, on-screen hooks, and descriptions MUST be written strictly in ${
+        plan?.socialTags.captionLanguageOverride || det.captionLanguageOverride
+      }`
+    );
+  }
+  if (det.forbiddenTerms.length > 0) {
+    guardrails.push(
+      `FORBIDDEN TERMINOLOGY (NEVER use in titles, hookHeadline, descriptions, keywords, or thumbnailText): ${det.forbiddenTerms
+        .map((t) => `"${t}"`)
+        .join(', ')}.`
+    );
+  }
+  if (det.requiredBrandTerms.length > 0) {
+    guardrails.push(
+      `REQUIRED EXACT BRAND TERMINOLOGY: ${det.requiredBrandTerms.map((t) => `"${t}"`).join(', ')}.`
+    );
+  }
+  if (det.requiresProductInteraction) {
+    guardrails.push(
+      'PRODUCT INTERACTION MANDATORY: Select ONLY moments where someone visibly interacts with, holds, tries on, demonstrates, or reacts directly to the featured product (REJECT passive wearing without interaction, robots, sculptures, or unrelated talking heads).'
+    );
+  }
+  if (det.approvedCreators.length > 0) {
+    guardrails.push(`Featured Campaign Talent / Fighters: ${det.approvedCreators.join(', ')}.`);
+  }
+  if (det.requireEntityEventOnScreen) {
+    guardrails.push(
+      'ON-SCREEN NAMING REQUIRED: Include the featured fighter/talent name AND event name inside hookHeadline and title (e.g., "LT • BKB 62").'
+    );
+  }
+  if (det.approvedLines.length > 0) {
+    guardrails.push(
+      `APPROVED ON-SCREEN TEXT ONLY — pick hookHeadline VERBATIM from this list (replace ONLY [NAME] with the actual featured creator): ${det.approvedLines
+        .slice(0, 35)
+        .map((l) => `"${l}"`)
+        .join(' | ')}`
+    );
+  } else if (det.approvedCopyOnly) {
+    guardrails.push(
+      'APPROVED WORDING RULE: Keep hookHeadline concise, strictly factual, matching exact clip content with ZERO clickbait or forbidden terms.'
+    );
+  }
+  if (det.whiteOutlineText) {
+    guardrails.push('Subtitle / On-Screen Text Style: crisp white text with black outline (subtitleStyle="clean", highlightColor="#FFFFFF").');
+  }
+  if (det.noExternalMusic) {
+    guardrails.push('Audio MUST use ONLY the original footage audio/music (bgmVibe="none", sfxMode="none", hookSfx="none")');
+  }
+  if (det.requiresOriginalCommentary) {
+    guardrails.push(
+      'Original personal reaction/commentary perspective REQUIRED on every clip — write grounded fan commentary hooks/descriptions, NEVER generic bare reposts'
+    );
+  }
+  if (det.neverMislabelAsGameplay) {
+    guardrails.push('NEVER mislabel orchestra/stage/trailer footage as gameplay');
+  }
+  if (det.noOtherTitleComparisons) {
+    guardrails.push('NEVER mention or compare other titles/games outside the brief subject');
+  }
+  if (det.noLeaksOrSpeculation) {
+    guardrails.push('NEVER present unconfirmed matchups or unconfirmed results as official');
+  }
+  if (det.noExaggeratedHooks) {
+    guardrails.push('Keep hookHeadline factual, genuine, and strictly supported by the footage (NO exaggerated clickbait, rage bait, or fabricated stats/claims)');
+  }
+  if (det.hardNoRestrictions.length > 0) {
+    guardrails.push(
+      `HARD CONTENT EXCLUSIONS (DO NOT select clips showing any of these): ${det.hardNoRestrictions.join('; ')}.`
+    );
+  }
+  if (guardrails.length > 0) {
+    parts.push(`- Mandatory Content Guardrails:\n  * ${guardrails.join('\n  * ')}`);
+  }
+
+  return parts.length > 0 ? `\n${parts.join('\n')}\n` : '';
+}
+
 async function generateMultiSourceRemixHighlights(params: {
   projectId: string;
   title: string;
@@ -341,17 +507,15 @@ async function generateMultiSourceRemixHighlights(params: {
     EDITING_PROFILES[analysis.recommendedProfile] ?? EDITING_PROFILES[category.defaultEditingProfile];
   const ai = getGeminiClient();
 
-  const cleanBrief = brief?.trim() || '';
-  const briefBlock = cleanBrief
-    ? `\nUSER CONSIGNE / CAMPAIGN BRIEF (MANDATORY COMPLIANCE):\n"""\n${cleanBrief}\n"""\n${
-        analysis.briefInterpretation ? `AI Editorial & Compliance Plan: ${analysis.briefInterpretation}\n` : ''
-      }`
-    : analysis.briefInterpretation
-    ? `\nAI Editorial Plan: ${analysis.briefInterpretation}\n`
-    : '';
+  const briefBlock = buildStructuredBriefBlock(brief, analysis);
+  const briefDirectives = analysis.briefPlan?.editingDirectives;
+  const detBrief = extractDeterministicBriefSignals(brief);
 
   const VALID_PROFILES = Object.keys(EDITING_PROFILES) as EditingProfileId[];
   const VALID_CROP_MODES: CropFocusMode[] = [
+    'ai-dynamic-focus',
+    'split-screen',
+    'pip-focus',
     'auto-speaker',
     'center',
     'left-subject',
@@ -457,8 +621,14 @@ async function generateMultiSourceRemixHighlights(params: {
       })
       .join('\n\n');
 
-    const minTotal = Math.max(12, Math.min(20, settings.minClipDuration || 15));
-    const maxTotal = Math.max(minTotal + 10, Math.min(55, settings.maxClipDuration || 45));
+    const minTotal = Math.max(
+      8,
+      Math.min(45, briefDirectives?.targetMinDurationSec || settings.minClipDuration || 15)
+    );
+    const maxTotal = Math.max(
+      minTotal + 6,
+      Math.min(75, briefDirectives?.targetMaxDurationSec || settings.maxClipDuration || 45)
+    );
 
     const sourceSpeechIntervals = new Map<number, Array<{ start: number; end: number }>>();
     for (const src of sources) {
@@ -489,12 +659,31 @@ CRITICAL REMIX & COMPLIANCE RULES:
 2. STRICT CONSIGNE COMPLIANCE: Read every rule in USER CONSIGNE carefully. If the brief requires showing a specific product/person on screen in every clip, verify against the attached frames and include a segment where it is clearly visible! Never include banned topics or altered voice speeds.
 3. VARIED PRO EDITING STYLES, MUSIC & TRANSITIONS: Give each generated video a DIFFERENT narrative angle, punchy hookHeadline (3–6 words), and VARIED creative direction:
    - editingProfile: mix "${VALID_PROFILES.join('", "')}"
-   - subtitleStyle: mix "karaoke-pop", "bold-highlight", "clean" with high-contrast #RRGGBB highlightColor
-   - bgmVibe: choose from "upbeat-pop", "lofi-warm", "hype-beat", "cinematic-warm", or "none" (use "none" ONLY if brief forbids music or pure ASMR/raw speech fits best; otherwise match the mood, e.g. "upbeat-pop" for fun/holiday/gifts, "cinematic-warm" for sweet emotional family reveals, "hype-beat" for fast energetic hooks!)
+   - cropMode: prefer "split-screen" whenever a streamer/gamer facecam + gameplay appear in the same frame or category is Gaming (facecam on TOP, gameplay on BOTTOM; NEVER use "fit-blur" if brief bans blurred backgrounds or for Gaming); prefer "ai-dynamic-focus" whenever subjects, products/gifts, or multiple reactions shift across frames; use "pip-focus" for main scene + close-up inset (or "auto-speaker" / "center" / "left-subject" / "right-subject"; use "fit-blur" ONLY for screen-share/slides when blur is allowed)
+   - subtitleStyle: mix "karaoke-pop", "bold-highlight", "clean" with high-contrast #RRGGBB highlightColor (use "karaoke-pop" + "#FACC15" for dynamic white-and-yellow gaming/viral captions)
+   - bgmVibe: ${
+     detBrief.noExternalMusic || briefDirectives?.preferredBgmVibe === 'none'
+       ? 'MUST be "none" (brief forbids external music and requires original footage audio only).'
+       : 'choose from "upbeat-pop", "lofi-warm", "hype-beat", "cinematic-warm", or "none" (use "none" ONLY if brief forbids music or pure ASMR/raw speech fits best; otherwise match the mood!)'
+   }
    - transitionStyle: mix "whip-slide", "zoom-punch", "dissolve", "flash-cut", "hard-cut"
-   - cameraEnergy: mix "dynamic" (smooth zoom-in/zoom-out + hook pop), "viral-shake" (impact vibration + fast punches), "calm" (gentle cinematic motion)
-   - sfxMode: choose from "playful-viral", "dramatic-impact", "smart-ui", "subtle-clean", or "none" (use "none" ONLY if brief explicitly bans sound effects; otherwise tailor to the clip vibe!)
-   - hookSfx & per-segment sfxCue: creatively match sound effects to each scene & highlight type from ["mouse-click", "clever-ding", "shock-boom", "buzz-zap", "whoosh-swish", "pop-bubble", "cash-sparkle", "riser-hit", "none"]:
+   - cameraEnergy: ${
+     detBrief.noExcessiveEffects
+       ? 'use "calm" or gentle "dynamic" (avoid shaking/excessive effects).'
+       : 'mix "dynamic" (smooth zoom-in/zoom-out + item focus rack-pans), "viral-shake" (impact vibration + fast punches), "calm" (gentle cinematic motion)'
+   }
+   - sfxMode: ${
+     detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+       ? 'MUST be "none" (preserve original footage audio only; set hookSfx="none" and every segment sfxCue="none").'
+       : detBrief.noExcessiveEffects
+       ? 'use "subtle-clean" or "none" (avoid excessive sound effects).'
+       : 'choose from "playful-viral", "dramatic-impact", "smart-ui", "subtle-clean", or "none" (use "none" ONLY if brief explicitly bans sound effects; otherwise tailor to the clip vibe!)'
+   }
+   - hookSfx & per-segment sfxCue: ${
+     detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+       ? 'set to "none"'
+       : 'creatively match sound effects to each scene & highlight type from ["mouse-click", "clever-ding", "shock-boom", "buzz-zap", "whoosh-swish", "pop-bubble", "cash-sparkle", "riser-hit", "none"]:'
+   }
      * "buzz-zap" for mistakes, awkward/funny fails, tense warnings, or "oops" beats
      * "shock-boom" for jaw-dropping hooks, surprises, plot twists, or big reactions
      * "clever-ding" for smart tips, clever punchlines, "aha!" insights, or smooth reveals
@@ -503,13 +692,17 @@ CRITICAL REMIX & COMPLIANCE RULES:
      * "whoosh-swish" or "riser-hit" for fast transitions or suspense build-ups
       * IMPORTANT: NEVER assign the exact same sfxCue twice in a row on consecutive segments (avoid repetitive SFX)!
    - COVER THUMBNAIL DIRECTION (attractive vertical cover matching this specific highlight & video vibe):
-     * thumbnailText: 2 to 4 ultra-punchy scroll-stopping cover words in ${analysis.detectedLanguage} (e.g., "SAINT NIC TAX", "HUGE KITSCH DROP", "WAIT WHO IS IT?")
-     * thumbnailEmojis: array of 2 to 3 expressive emojis that fit the exact moment & emotion (e.g., ["🎅", "😭", "🎁"] or ["✨", "💖", "🔥"])
+     * thumbnailText: 2 to 4 ultra-punchy scroll-stopping cover words in ${
+       analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+     } (e.g., "LIVE ORCHESTRA MAGIC", "CHILLS EVERY TIME")
+     * thumbnailEmojis: array of 1 to 2 fitting emojis matching the emotion
      * thumbnailStyle: choose best cover vibe from ["viral-pop", "lifestyle-warm", "cinematic-editorial", "comedy-sticker", "tech-neon", "podcast-quote"] matching this clip & brand vibe
-     * thumbnailSegmentIndex: 0-based index into your segments array showing the clearest hero face/product/action frame for the cover
+     * thumbnailSegmentIndex: 0-based index into your segments array showing the clearest hero face/performer/action frame for the cover
 4. EXACT SOURCE TIMESTAMPS: For every segment in a remix video, sourceIndex MUST be between 0 and ${sources.length - 1}, and startTime/endTime MUST stay strictly inside that source's exact duration, with each cut >= 2.2s and total assembled duration around ${minTotal}s-${maxTotal}s.
 5. COMPLETE SPOKEN THOUGHTS: When a segment contains dialogue, start and end on natural phrase boundaries so sentences NEVER cut mid-word.
-6. SAME-LANGUAGE METADATA: Write hookHeadline, title, thumbnailText, and description in ${analysis.detectedLanguage}.
+6. SAME-LANGUAGE METADATA: Write hookHeadline, title, thumbnailText, and description strictly in ${
+        analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+      }.
 
 Source Footage & Transcripts:
 ${sourceDetailsText}`,
@@ -782,18 +975,46 @@ ${sourceDetailsText}`,
         item.editingProfile as EditingProfileId
       )
         ? (item.editingProfile as EditingProfileId)
+        : detBrief.isGamingSplitBrief
+        ? 'Gaming'
         : fallbackProfiles[rIdx % fallbackProfiles.length] ?? profileSpec.id;
-      const chosenCrop: CropFocusMode = VALID_CROP_MODES.includes(item.cropMode as CropFocusMode)
-        ? (item.cropMode as CropFocusMode)
-        : EDITING_PROFILES[chosenProfile].cropMode;
-      const chosenSub: SubtitleStylePreset = VALID_SUBTITLE_STYLES.includes(
-        item.subtitleStyle as SubtitleStylePreset
-      )
-        ? (item.subtitleStyle as SubtitleStylePreset)
-        : fallbackSubs[rIdx % fallbackSubs.length];
+      const explicitBriefCrop =
+        briefDirectives?.preferredCropMode &&
+        briefDirectives.preferredCropMode !== 'auto' &&
+        VALID_CROP_MODES.includes(briefDirectives.preferredCropMode as CropFocusMode)
+          ? (briefDirectives.preferredCropMode as CropFocusMode)
+          : undefined;
+      const rawChosenCrop: CropFocusMode =
+        explicitBriefCrop ??
+        (VALID_CROP_MODES.includes(item.cropMode as CropFocusMode)
+          ? (item.cropMode as CropFocusMode)
+          : EDITING_PROFILES[chosenProfile].cropMode);
+      const forbidBlur =
+        detBrief.noBlurBackground || chosenProfile === 'Gaming' || category.id === 'gaming';
+      const chosenCrop: CropFocusMode =
+        forbidBlur && rawChosenCrop === 'fit-blur'
+          ? detBrief.isGamingSplitBrief || chosenProfile === 'Gaming' || category.id === 'gaming'
+            ? 'split-screen'
+            : 'ai-dynamic-focus'
+          : rawChosenCrop;
+      const explicitBriefSub =
+        briefDirectives?.preferredSubtitleStyle &&
+        briefDirectives.preferredSubtitleStyle !== 'auto' &&
+        VALID_SUBTITLE_STYLES.includes(briefDirectives.preferredSubtitleStyle as SubtitleStylePreset)
+          ? (briefDirectives.preferredSubtitleStyle as SubtitleStylePreset)
+          : undefined;
+      const chosenSub: SubtitleStylePreset =
+        explicitBriefSub ??
+        (VALID_SUBTITLE_STYLES.includes(item.subtitleStyle as SubtitleStylePreset)
+          ? (item.subtitleStyle as SubtitleStylePreset)
+          : fallbackSubs[rIdx % fallbackSubs.length]);
       const chosenColor =
-        typeof item.highlightColor === 'string' &&
-        /^#[0-9a-fA-F]{6}$/.test(item.highlightColor.trim())
+        briefDirectives?.highlightColor && /^#[0-9a-fA-F]{6}$/.test(briefDirectives.highlightColor)
+          ? briefDirectives.highlightColor
+          : detBrief.preferredHighlightColor
+          ? detBrief.preferredHighlightColor
+          : typeof item.highlightColor === 'string' &&
+            /^#[0-9a-fA-F]{6}$/.test(item.highlightColor.trim())
           ? item.highlightColor.trim().toUpperCase()
           : fallbackPalette[rIdx % fallbackPalette.length];
       const chosenZoom =
@@ -802,27 +1023,61 @@ ${sourceDetailsText}`,
           : typeof item.dynamicZoom === 'boolean'
           ? item.dynamicZoom
           : EDITING_PROFILES[chosenProfile].allowDynamicZoom;
-      const chosenBgm: BgmVibe = VALID_BGM_VIBES.has(item.bgmVibe as BgmVibe)
-        ? (item.bgmVibe as BgmVibe)
-        : fallbackBgms[rIdx % fallbackBgms.length];
+      const chosenBgm: BgmVibe =
+        detBrief.noExternalMusic || briefDirectives?.preferredBgmVibe === 'none'
+          ? 'none'
+          : briefDirectives?.preferredBgmVibe && briefDirectives.preferredBgmVibe !== 'auto'
+          ? briefDirectives.preferredBgmVibe
+          : VALID_BGM_VIBES.has(item.bgmVibe as BgmVibe)
+          ? (item.bgmVibe as BgmVibe)
+          : fallbackBgms[rIdx % fallbackBgms.length];
       const chosenTransition: TransitionStyle = VALID_TRANSITIONS.has(item.transitionStyle as TransitionStyle)
         ? (item.transitionStyle as TransitionStyle)
         : fallbackTransitions[rIdx % fallbackTransitions.length];
-      const chosenEnergy: CameraEnergy = VALID_ENERGIES.has(item.cameraEnergy as CameraEnergy)
+      const rawEnergy: CameraEnergy = VALID_ENERGIES.has(item.cameraEnergy as CameraEnergy)
         ? (item.cameraEnergy as CameraEnergy)
         : fallbackEnergies[rIdx % fallbackEnergies.length];
-      const chosenSfxMode: SfxMode = VALID_SFX_MODES.has(item.sfxMode as SfxMode)
-        ? (item.sfxMode as SfxMode)
-        : fallbackSfxModes[rIdx % fallbackSfxModes.length];
+      const chosenEnergy: CameraEnergy =
+        detBrief.noExcessiveEffects && rawEnergy === 'viral-shake' ? 'dynamic' : rawEnergy;
+      const chosenSfxMode: SfxMode =
+        detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+          ? 'none'
+          : briefDirectives?.preferredSfxMode && briefDirectives.preferredSfxMode !== 'auto'
+          ? briefDirectives.preferredSfxMode
+          : VALID_SFX_MODES.has(item.sfxMode as SfxMode)
+          ? (item.sfxMode as SfxMode)
+          : fallbackSfxModes[rIdx % fallbackSfxModes.length];
+      const chosenJumpCut: JumpCutPacing =
+        briefDirectives?.preferredJumpCutPacing ?? detBrief.preferredJumpCutPacing ?? 'auto';
       const rawHookSfx = String(item.hookSfx || '').trim() as SfxCueType | 'auto' | 'none';
       const chosenHookSfx: HighlightRecord['hookSfx'] =
-        rawHookSfx === 'auto' || VALID_SFX_CUES.has(rawHookSfx)
+        chosenSfxMode === 'none'
+          ? 'none'
+          : rawHookSfx === 'auto' || VALID_SFX_CUES.has(rawHookSfx)
           ? rawHookSfx
           : fallbackHookSfx[rIdx % fallbackHookSfx.length];
+      if (chosenSfxMode === 'none') {
+        for (const s of cleanSegs) {
+          s.sfxCue = 'none';
+        }
+      }
 
-      const cleanTitle = (item.title || `Viral Remix #${rIdx + 1}`).trim();
-      const cleanHook =
-        (item.hookHeadline || '').trim() || cleanTitle.split(/\s+/).slice(0, 5).join(' ');
+      const sanitizeHlText = (raw: string) =>
+        detBrief.forbiddenTerms.length > 0
+          ? sanitizeTextAgainstForbiddenTerms(raw, detBrief.forbiddenTerms, detBrief.requiredBrandTerms)
+          : raw;
+
+      const cleanTitle = sanitizeHlText((item.title || `Viral Remix #${rIdx + 1}`).trim());
+      const cleanHook = sanitizeHlText(
+        (item.hookHeadline || '').trim() || cleanTitle.split(/\s+/).slice(0, 5).join(' ')
+      );
+      const cleanDesc = sanitizeHlText((item.description || '').trim());
+      const cleanExplanation = sanitizeHlText(
+        (item.selectionExplanation || 'Cross-clip viral remix montage').trim()
+      );
+      const cleanKeywords = (Array.isArray(item.keywords) ? item.keywords.slice(0, 6) : [])
+        .map((k) => sanitizeHlText(k))
+        .filter((k) => k && findForbiddenTermViolations(k, detBrief.forbiddenTerms).length === 0);
 
       if (typeof item.thumbnailSegmentIndex === 'number' && cleanSegs.length > 0) {
         const tIdx = Math.max(0, Math.min(cleanSegs.length - 1, Math.round(item.thumbnailSegmentIndex)));
@@ -841,20 +1096,20 @@ ${sourceDetailsText}`,
               bgmVibe: chosenBgm,
               sfxMode: chosenSfxMode,
               title: cleanTitle,
-              description: (item.description || '').trim(),
+              description: cleanDesc,
             },
             brief
           );
 
       const fallbackThumbCopy = deriveFallbackThumbnailCopy(
         {
-          thumbnailText: item.thumbnailText,
+          thumbnailText: item.thumbnailText ? sanitizeHlText(item.thumbnailText) : undefined,
           thumbnailEmojis: splitGraphemeEmojis(item.thumbnailEmojis),
           hookHeadline: cleanHook,
           title: cleanTitle,
-          description: (item.description || '').trim(),
+          description: cleanDesc,
           categoryName: category.name,
-          keywords: Array.isArray(item.keywords) ? item.keywords.slice(0, 6) : [],
+          keywords: cleanKeywords,
         },
         chosenThumbStyle,
         brief
@@ -868,12 +1123,12 @@ ${sourceDetailsText}`,
         duration: totalDur,
         title: cleanTitle,
         hookHeadline: cleanHook,
-        description: (item.description || '').trim(),
+        description: cleanDesc,
         categoryId: category.id,
         categoryName: category.name,
         secondaryCategoryName: item.secondaryCategoryName?.trim() || null,
-        selectionExplanation: (item.selectionExplanation || 'Cross-clip viral remix montage').trim(),
-        keywords: Array.isArray(item.keywords) ? item.keywords.slice(0, 6) : [],
+        selectionExplanation: cleanExplanation,
+        keywords: cleanKeywords,
         criteriaBreakdown: breakdown,
         status: breakdown.totalScore >= 75 || results.length < 3 ? 'selected' : 'candidate',
         editingProfile: chosenProfile,
@@ -881,8 +1136,14 @@ ${sourceDetailsText}`,
         highlightColor: chosenColor,
         cropMode: chosenCrop,
         dynamicZoom: chosenZoom,
+        jumpCutPacing: chosenJumpCut,
         normalizeAudio: EDITING_PROFILES[chosenProfile]?.normalizeAudio ?? profileSpec.normalizeAudio,
         watermarkEnabled: settings.enableWatermarkByDefault,
+        logoEnabled: true,
+        ctaOverlayEnabled:
+          detBrief.approvedCopyOnly || /\bengagement\s+bait\b/i.test(brief || '')
+            ? false
+            : settings.enableCtaOverlayByDefault !== false,
         renderedVideoUrl: null,
         qcReport: null,
         editSegments: cleanSegs,
@@ -891,13 +1152,28 @@ ${sourceDetailsText}`,
         cameraEnergy: chosenEnergy,
         sfxMode: chosenSfxMode,
         hookSfx: chosenHookSfx,
-        thumbnailText: fallbackThumbCopy.text,
+        thumbnailText: sanitizeHlText(fallbackThumbCopy.text),
         thumbnailEmojis: fallbackThumbCopy.emojis,
         thumbnailStyle: chosenThumbStyle,
       });
     }
 
     results.sort((a, b) => b.criteriaBreakdown.totalScore - a.criteriaBreakdown.totalScore);
+    const combinedTranscript = sources.flatMap((s) => s.transcript ?? []);
+    for (const hl of results) {
+      hl.youtubeIntelligence = buildHighlightYoutubeIntelligence({
+        highlight: hl,
+        transcript: combinedTranscript,
+        brief,
+      });
+    }
+    await enrichHighlightsWithAiCameraFocus({
+      projectId,
+      highlights: results,
+      sources,
+      transcript: [],
+      brief,
+    });
     return results;
   } finally {
     if (fs.existsSync(tmpFramesDir)) {
@@ -934,24 +1210,26 @@ export async function generateAndScoreHighlights(params: {
       return remixes;
     }
   }
-  const cleanBrief = brief?.trim() || '';
-  const briefBlock = cleanBrief
-    ? `\nUSER CONSIGNE / CREATIVE BRIEF (HIGH PRIORITY — follow strictly when picking moments, tone, and length):\n"""\n${cleanBrief}\n"""\n${
-        analysis.briefInterpretation
-          ? `AI Creative Plan from Brief: ${analysis.briefInterpretation}\n`
-          : ''
-      }`
-    : analysis.briefInterpretation
-    ? `\nAI Creative Plan: ${analysis.briefInterpretation}\n`
-    : '';
+  const briefBlock = buildStructuredBriefBlock(brief, analysis);
+  const growthDirectives = buildGrowthFeedbackDirectives(store.getGrowthWorkspace());
+  const growthFeedbackBlock =
+    growthDirectives.length > 0
+      ? `\nACTIVE CHANNEL GROWTH & RETENTION FEEDBACK (LEARN FROM PAST PERFORMANCE):\n${growthDirectives
+          .map((d) => `- ${d}`)
+          .join('\n')}\n`
+      : '';
+  const briefDirectives = analysis.briefPlan?.editingDirectives;
+  const detBrief = extractDeterministicBriefSignals(brief);
   const category = findCategoryByIdOrName(analysis.primaryCategoryId, settings.customCategories);
   const profileSpec =
     EDITING_PROFILES[analysis.recommendedProfile] ?? EDITING_PROFILES[category.defaultEditingProfile];
   const ai = getGeminiClient();
 
   const duration = metadata.duration;
-  const effectiveMin = Math.min(settings.minClipDuration, Math.max(3, duration * 0.25));
-  const effectiveMax = Math.min(settings.maxClipDuration, duration);
+  const requestedMin = briefDirectives?.targetMinDurationSec || settings.minClipDuration;
+  const requestedMax = briefDirectives?.targetMaxDurationSec || settings.maxClipDuration;
+  const effectiveMin = Math.min(requestedMin, Math.max(3, duration * 0.25));
+  const effectiveMax = Math.max(effectiveMin + 3, Math.min(requestedMax, duration));
 
   const formattedLines = transcript.map(
     (s) => `[${s.start.toFixed(2)}s -> ${s.end.toFixed(2)}s] (${s.speaker}): ${s.text}`
@@ -1018,7 +1296,7 @@ Primary Category: ${category.name}
 Secondary Categories: ${analysis.secondaryCategories.map((c) => c.categoryName).join(', ') || 'None'}
 Key Topics: ${analysis.mainTopics.join(', ') || 'General'}
 Emotional & Narrative Arc: ${analysis.emotionalArc}
-${briefBlock}
+${briefBlock}${growthFeedbackBlock}
 Category-Specific Selection Strategy (${category.name}):
 ${category.highlightStrategy}
 
@@ -1027,11 +1305,13 @@ Target Clip Duration Window:
 - For short source videos (<30s), pick the strongest 1-3 self-contained segments (>=4s).
 
 HIGH-ACCURACY EDITORIAL GATES (MUST PASS ALL):
-1. ZERO DANGLING OPENINGS: The very first sentence MUST grab attention cold without relying on earlier context (avoid clips starting with "And so...", "That's why...", "Like I said...", or unanswered pronouns).
-2. COMPLETE PAYOFF ARC: Every clip MUST contain Hook -> Core Insight/Story -> Satisfying Resolution/Punchline. Never end mid-thought or cut before the reaction/takeaway.
+1. ZERO DANGLING OPENINGS: The very first sentence or visual beat MUST grab attention cold without relying on earlier context (avoid clips starting with "And so...", "That's why...", "Like I said...", or unanswered pronouns).
+2. COMPLETE PAYOFF ARC: Every clip MUST contain Hook -> Core Insight/Performance/Story -> Satisfying Resolution/Punchline. Never end mid-thought or cut before the reaction/musical climax.
 3. EXACT QUOTE ANCHORS: Provide exactStartPhrase (the verbatim first 5-8 words spoken at clip start) and exactEndPhrase (the verbatim last 5-8 words spoken at clip end) copied directly from the transcript so boundaries lock onto exact voice utterances.
 4. HONEST RUBRIC SCORING (0-100 integers): Reserve 85+ ONLY for genuinely standout, scroll-stopping, standalone moments. Never inflate scores on filler or rambling transitions.
-5. SAME-LANGUAGE METADATA: Write concise punchy hook titles (3-7 words) and descriptions in ${analysis.detectedLanguage}.
+5. BRIEF-COMPLIANT METADATA: Write concise, authentic hook titles (3-7 words) and descriptions strictly in ${
+      analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+    }${detBrief.requiresOriginalCommentary ? ' reflecting genuine fan commentary/reaction grounded strictly in the footage' : ''}${detBrief.neverMislabelAsGameplay ? ' (NEVER mislabel non-gameplay or live orchestra footage as gameplay)' : ''}${detBrief.noOtherTitleComparisons ? ' (NEVER compare with other titles/games)' : ''}.
 6. Propose ${perWindowTarget} distinct non-overlapping candidates from this section.
 
 ${windowNote}
@@ -1203,6 +1483,9 @@ ${win.text}`;
 
   const VALID_PROFILES = Object.keys(EDITING_PROFILES) as EditingProfileId[];
   const VALID_CROP_MODES: CropFocusMode[] = [
+    'ai-dynamic-focus',
+    'split-screen',
+    'pip-focus',
     'auto-speaker',
     'center',
     'left-subject',
@@ -1247,51 +1530,68 @@ ${win.text}`;
         { inlineData: { mimeType: string; data: string } } | { text: string }
       > = [];
 
-      // Sample 1 lightweight frame per candidate clip so AI sees framing (slides vs 2 speakers vs off-center)
+      // Sample 1-2 lightweight frames per candidate clip so AI verifies visual subject & product interaction
+      const needDualVisualFrames =
+        detBrief.requiresProductInteraction ||
+        Boolean(analysis.briefPlan?.mustShowOnScreen && analysis.briefPlan.mustShowOnScreen.length > 0);
       if (sourcePath && fs.existsSync(sourcePath)) {
         fs.mkdirSync(tmpFramesDir, { recursive: true });
         await Promise.all(
           dedupedPass1.map(async (entry, idx) => {
-            const midSec = Number(((entry.startTime + entry.endTime) / 2).toFixed(2));
-            const framePath = path.join(tmpFramesDir, `cand_${idx}.jpg`);
-            try {
-              await execFileAsync(
-                'ffmpeg',
-                [
-                  '-y',
-                  '-nostats',
-                  '-loglevel',
-                  'error',
-                  '-ss',
-                  String(midSec),
-                  '-i',
-                  sourcePath,
-                  '-frames:v',
-                  '1',
-                  '-vf',
-                  'scale=384:-2',
-                  '-q:v',
-                  '5',
-                  framePath,
-                ],
-                { maxBuffer: 2 * 1024 * 1024 }
-              );
-            } catch {
-              // Best-effort visual sampling
+            const durSpan = Math.max(2, entry.endTime - entry.startTime);
+            const timestamps = needDualVisualFrames
+              ? [
+                  Number((entry.startTime + durSpan * 0.25).toFixed(2)),
+                  Number((entry.startTime + durSpan * 0.65).toFixed(2)),
+                ]
+              : [Number(((entry.startTime + entry.endTime) / 2).toFixed(2))];
+            for (let fIdx = 0; fIdx < timestamps.length; fIdx++) {
+              const framePath = path.join(tmpFramesDir, `cand_${idx}_${fIdx}.jpg`);
+              try {
+                await execFileAsync(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-nostats',
+                    '-loglevel',
+                    'error',
+                    '-ss',
+                    String(timestamps[fIdx]),
+                    '-i',
+                    sourcePath,
+                    '-frames:v',
+                    '1',
+                    '-vf',
+                    'scale=384:-2',
+                    '-q:v',
+                    '5',
+                    framePath,
+                  ],
+                  { maxBuffer: 2 * 1024 * 1024 }
+                );
+              } catch {
+                // Best-effort visual sampling
+              }
             }
           })
         );
 
         for (let idx = 0; idx < dedupedPass1.length; idx++) {
-          const framePath = path.join(tmpFramesDir, `cand_${idx}.jpg`);
-          if (fs.existsSync(framePath)) {
-            criticParts.push({ text: `Visual Frame for Candidate #${idx}:` });
-            criticParts.push({
-              inlineData: {
-                mimeType: 'image/jpeg',
-                data: fs.readFileSync(framePath).toString('base64'),
-              },
-            });
+          for (let fIdx = 0; fIdx < (needDualVisualFrames ? 2 : 1); fIdx++) {
+            const framePath = path.join(tmpFramesDir, `cand_${idx}_${fIdx}.jpg`);
+            if (fs.existsSync(framePath)) {
+              criticParts.push({
+                text: needDualVisualFrames
+                  ? `Visual Frame ${fIdx + 1}/2 for Candidate #${idx}:`
+                  : `Visual Frame for Candidate #${idx}:`,
+              });
+              criticParts.push({
+                inlineData: {
+                  mimeType: 'image/jpeg',
+                  data: fs.readFileSync(framePath).toString('base64'),
+                },
+              });
+            }
           }
         }
       }
@@ -1317,25 +1617,44 @@ Video Title: "${title}" | Source Resolution: ${metadata.width}x${metadata.height
 Category Rubric Weights: Hook=${category.criteriaWeights.hookStrength}, Context=${category.criteriaWeights.standaloneContext}, Interest=${category.criteriaWeights.audienceInterest}, Value=${category.criteriaWeights.emotionalOrInfoValue}, Completeness=${category.criteriaWeights.contentCompleteness}.
 ${briefBlock}
 For EVERY candidate index (0 to ${dedupedPass1.length - 1}), inspect BOTH its Visual Frame (if attached), the User Consigne (if provided), AND its Transcript Context:
-1. BOUNDARIES & KEEP GATE: Verify <CLIP_START> opens with an immediate attention-grabbing hook (zero unresolved context) and <CLIP_END> delivers a complete payoff. If 1 adjacent line makes it cleaner while staying near ${effectiveMin.toFixed(0)}s-${effectiveMax.toFixed(0)}s, supply verbatim refinedStartPhrase / refinedEndPhrase. Set keep=false ONLY if genuinely weak/filler.
+1. BOUNDARIES & KEEP GATE: Verify <CLIP_START> opens with an immediate attention-grabbing hook (zero unresolved context) and <CLIP_END> delivers a complete payoff. Verify the visual frame & transcript satisfy any Campaign Brief visual/topic requirements and violate zero Forbidden Rules. If 1 adjacent line makes it cleaner while staying near ${effectiveMin.toFixed(0)}s-${effectiveMax.toFixed(0)}s, supply verbatim refinedStartPhrase / refinedEndPhrase. Set keep=false if genuinely weak/filler or if it violates a strict brief rule.
 2. VIRAL TITLING & HOOK BANNER:
-   - refinedTitle: engaging social title (4-8 words in ${analysis.detectedLanguage}).
-   - hookHeadline: ultra-punchy 3-5 word on-screen banner headline in ${analysis.detectedLanguage} that sparks curiosity in <0.5s (e.g. "NEVER IGNORE THIS SIGN", "THE $100K PRICING SECRET").
+   - refinedTitle: engaging social title (4-8 words in ${
+     analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+   }).
+   - hookHeadline: short, readable on-screen hook (3-7 words in ${
+     analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+   }) strictly supported by the actual footage${detBrief.noExaggeratedHooks ? ' (NO exaggerated/clickbait claims)' : ''}. NEVER output generic template labels like "GAMING CLIP" or category boilerplate.
 3. PER-CLIP VISUAL FRAMING & EDITING DIRECTION (DO NOT blindly copy one preset to every clip — tailor each clip!):
-   - editingProfile: choose best from [${VALID_PROFILES.join(', ')}] matching this specific clip's mood & content.
+   - editingProfile: choose best from [${VALID_PROFILES.join(', ')}] matching this specific clip's mood & content (use "Gaming" for streamer reaction + gameplay clips).
    - cropMode: choose accurately from [${VALID_CROP_MODES.join(', ')}]:
-     * Use "fit-blur" if visual frame shows slides, text overlays, charts, code, UI demos, or critical wide action that cropping to 9:16 would cut off!
-     * Use "auto-speaker" if 2+ speakers appear or it's an active podcast/interview exchange.
-     * Use "left-subject" or "right-subject" if single main subject clearly sits off-center left/right.
-     * Use "center" for centered speaker/action.
-   - subtitleStyle: choose best from [${VALID_SUBTITLE_STYLES.join(', ')}] ("karaoke-pop" for high-energy/viral/comedy/gaming, "bold-highlight" for podcasts/motivation/debates, "clean" for cinematic/stories/travel, "minimal-caption" ONLY for dense text/tutorials where captions shouldn't cover visuals).
-   - highlightColor: choose a high-contrast #RRGGBB hex accent that pops cleanly over that clip's frame & mood (e.g. #FACC15, #38BDF8, #F59E0B, #22C55E, #FB7185, #A78BFA).
-   - dynamicZoom: true for engaging talking heads/stories/action to boost retention; false ONLY when screens/slides require crisp static readability.
-   - sfxMode: choose from ["playful-viral", "dramatic-impact", "smart-ui", "subtle-clean", "none"] matching the clip's mood & brief ("none" only if brief forbids SFX).
-   - hookSfx: pick the best opening sound effect from ["mouse-click", "clever-ding", "shock-boom", "buzz-zap", "whoosh-swish", "pop-bubble", "cash-sparkle", "riser-hit", "none"] (e.g. "shock-boom" for surprises, "clever-ding" for smart tips, "buzz-zap" for mistakes/tension, "mouse-click" for screens/UI, "cash-sparkle" for gifts/wins).
+     * Use "split-screen" for Gaming / Streamer Facecam + Gameplay clips (isolated facecam on TOP, full gameplay on BOTTOM!) OR when a wide frame clearly contains TWO side-by-side subjects/people/item+reaction worth stacking top/bottom simultaneously!
+     * Use "ai-dynamic-focus" (recommended default for engaging footage!) when people, performers, instruments, products, or reactions benefit from dynamic zoom-in, zoom-out, and clean reframing!
+     * Use "pip-focus" when one primary scene should fill the 9:16 frame with a sharp inset zoom box on a secondary reaction/detail!
+     * Use "auto-speaker" for classic left/right 2-person podcast dialogue switching.
+     * Use "left-subject" or "right-subject" if single main subject stays static off-center left/right.
+     * Use "center" for static centered framing.
+     * Use "fit-blur" ONLY if visual frame shows non-gaming slides/charts/UI demos AND the brief does NOT ban blurred backgrounds (NEVER use "fit-blur" for Gaming/streamer clips or when brief bans blurred backgrounds!).
+   - subtitleStyle: choose best from [${VALID_SUBTITLE_STYLES.join(', ')}] ("karaoke-pop" for high-energy/viral/comedy/gaming with crisp white-and-yellow active word pop, "bold-highlight" for podcasts/motivation/debates, "clean" for cinematic/stories/orchestra/travel, "minimal-caption" ONLY for dense text/tutorials where captions shouldn't cover visuals).
+   - highlightColor: choose a high-contrast #RRGGBB hex accent that pops cleanly over that clip's frame & mood (use "#FACC15" for white-and-yellow gaming/viral captions; other accents: #38BDF8, #F59E0B, #22C55E, #FB7185, #A78BFA).
+   - dynamicZoom: true for engaging talking heads/stories/gaming/action to boost retention; false ONLY when screens/slides require crisp static readability.
+   - sfxMode: ${
+     detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+       ? 'MUST be "none" (preserve original footage audio only).'
+       : detBrief.noExcessiveEffects
+       ? 'use "subtle-clean" or "none" (avoid excessive effects).'
+       : 'choose from ["playful-viral", "dramatic-impact", "smart-ui", "subtle-clean", "none"] matching the clip\'s mood & brief ("none" only if brief forbids SFX).'
+   }
+   - hookSfx: ${
+     detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+       ? 'MUST be "none"'
+       : 'pick the best opening sound effect from ["mouse-click", "clever-ding", "shock-boom", "buzz-zap", "whoosh-swish", "pop-bubble", "cash-sparkle", "riser-hit", "none"]'
+   }
 4. COVER THUMBNAIL DESIGN (attractive vertical cover tailored to this highlight & overall video vibe):
-   - thumbnailText: 2 to 4 ultra-punchy cover words in ${analysis.detectedLanguage} that spark instant curiosity.
-   - thumbnailEmojis: array of 2 to 3 expressive emojis matching the exact scene emotion & topic.
+   - thumbnailText: 2 to 4 ultra-punchy cover words in ${
+     analysis.briefPlan?.socialTags.captionLanguageOverride || detBrief.captionLanguageOverride || analysis.detectedLanguage
+   } that spark instant curiosity.
+   - thumbnailEmojis: array of 1 to 2 expressive emojis matching the exact scene emotion & topic.
    - thumbnailStyle: choose best art-direction style from ["viral-pop", "lifestyle-warm", "cinematic-editorial", "comedy-sticker", "tech-neon", "podcast-quote"] matching this clip & overall video type.
 
 ${reviewBlock}`,
@@ -1502,20 +1821,30 @@ ${reviewBlock}`,
         )
           ? (rev.editingProfile as EditingProfileId)
           : profileSpec.id;
-        const chosenCrop: CropFocusMode = VALID_CROP_MODES.includes(rev.cropMode as CropFocusMode)
+        const rawCriticCrop: CropFocusMode = VALID_CROP_MODES.includes(rev.cropMode as CropFocusMode)
           ? (rev.cropMode as CropFocusMode)
           : EDITING_PROFILES[chosenProfile].cropMode;
+        const forbidCriticBlur =
+          detBrief.noBlurBackground || chosenProfile === 'Gaming' || category.id === 'gaming';
+        const chosenCrop: CropFocusMode =
+          forbidCriticBlur && rawCriticCrop === 'fit-blur'
+            ? detBrief.isGamingSplitBrief || chosenProfile === 'Gaming' || category.id === 'gaming'
+              ? 'split-screen'
+              : 'ai-dynamic-focus'
+            : rawCriticCrop;
         const chosenSub: SubtitleStylePreset = VALID_SUBTITLE_STYLES.includes(
           rev.subtitleStyle as SubtitleStylePreset
         )
           ? (rev.subtitleStyle as SubtitleStylePreset)
           : EDITING_PROFILES[chosenProfile].subtitlePreset;
         const chosenColor =
-          typeof rev.highlightColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rev.highlightColor.trim())
+          detBrief.preferredHighlightColor
+            ? detBrief.preferredHighlightColor
+            : typeof rev.highlightColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rev.highlightColor.trim())
             ? rev.highlightColor.trim().toUpperCase()
             : EDITING_PROFILES[chosenProfile].highlightColorHex || settings.defaultHighlightColor;
         const chosenZoom =
-          chosenCrop === 'fit-blur'
+          category.avoidEffects || chosenCrop === 'fit-blur'
             ? false
             : typeof rev.dynamicZoom === 'boolean'
             ? rev.dynamicZoom
@@ -1632,7 +1961,7 @@ ${reviewBlock}`,
     });
     if (isDuplicate) continue;
 
-    // Optional ultra-fast acoustic onset/offset polish for top candidates
+    // Optional ultra-fast acoustic onset/offset polish clamped cleanly inside transcript sentence limits
     if (hasLocalAudio && sourcePath && results.length < 8) {
       const polished = await polishHighlightAcousticBounds({
         projectId,
@@ -1640,9 +1969,21 @@ ${reviewBlock}`,
         startTime,
         endTime,
         totalDuration: duration,
+        transcript,
       });
       startTime = polished.startTime;
       endTime = polished.endTime;
+    }
+
+    if (transcript.length > 0) {
+      const snapped = snapBoundsToTranscriptSentences({
+        startTime,
+        endTime,
+        transcript,
+        totalDuration: duration,
+      });
+      startTime = snapped.startTime;
+      endTime = snapped.endTime;
     }
 
     const finalDuration = Number(Math.max(3, endTime - startTime).toFixed(2));
@@ -1673,38 +2014,119 @@ ${reviewBlock}`,
       brief
     );
 
-    results.push({
+    const rawFinalCrop: CropFocusMode =
+      briefDirectives?.preferredCropMode &&
+      briefDirectives.preferredCropMode !== 'auto' &&
+      VALID_CROP_MODES.includes(briefDirectives.preferredCropMode as CropFocusMode)
+        ? (briefDirectives.preferredCropMode as CropFocusMode)
+        : entry.cropMode;
+    const forbidFinalBlur =
+      detBrief.noBlurBackground || entry.editingProfile === 'Gaming' || category.id === 'gaming';
+    const finalCropMode: CropFocusMode =
+      forbidFinalBlur && rawFinalCrop === 'fit-blur'
+        ? detBrief.isGamingSplitBrief || entry.editingProfile === 'Gaming' || category.id === 'gaming'
+          ? 'split-screen'
+          : 'ai-dynamic-focus'
+        : rawFinalCrop;
+    const finalSubStyle: SubtitleStylePreset =
+      briefDirectives?.preferredSubtitleStyle &&
+      briefDirectives.preferredSubtitleStyle !== 'auto' &&
+      VALID_SUBTITLE_STYLES.includes(briefDirectives.preferredSubtitleStyle as SubtitleStylePreset)
+        ? (briefDirectives.preferredSubtitleStyle as SubtitleStylePreset)
+        : entry.subtitleStyle;
+    const finalColor =
+      briefDirectives?.highlightColor && /^#[0-9a-fA-F]{6}$/.test(briefDirectives.highlightColor)
+        ? briefDirectives.highlightColor
+        : detBrief.preferredHighlightColor
+        ? detBrief.preferredHighlightColor
+        : entry.highlightColor;
+    const finalBgm: BgmVibe =
+      detBrief.noExternalMusic || briefDirectives?.preferredBgmVibe === 'none'
+        ? 'none'
+        : briefDirectives?.preferredBgmVibe && briefDirectives.preferredBgmVibe !== 'auto'
+        ? briefDirectives.preferredBgmVibe
+        : detBrief.preferredBgmVibe && detBrief.preferredBgmVibe !== 'auto'
+        ? detBrief.preferredBgmVibe
+        : 'auto';
+    const finalSfxMode: SfxMode =
+      detBrief.preferredSfxMode === 'none' || briefDirectives?.preferredSfxMode === 'none'
+        ? 'none'
+        : briefDirectives?.preferredSfxMode && briefDirectives.preferredSfxMode !== 'auto'
+        ? briefDirectives.preferredSfxMode
+        : detBrief.preferredSfxMode && detBrief.preferredSfxMode !== 'auto'
+        ? detBrief.preferredSfxMode
+        : entry.sfxMode;
+    const finalJumpCut: JumpCutPacing =
+      briefDirectives?.preferredJumpCutPacing ?? detBrief.preferredJumpCutPacing ?? 'auto';
+    const finalCameraHookSfx = finalSfxMode === 'none' ? 'none' : entry.hookSfx;
+
+    const sanitizeFinalText = (raw: string) =>
+      detBrief.forbiddenTerms.length > 0
+        ? sanitizeTextAgainstForbiddenTerms(raw, detBrief.forbiddenTerms, detBrief.requiredBrandTerms)
+        : raw;
+
+    const sanitizedTitle = sanitizeFinalText(entry.title);
+    const sanitizedHook = sanitizeFinalText(entry.hookHeadline);
+    const sanitizedDesc = sanitizeFinalText(entry.item.cand.description.trim());
+    const sanitizedExplanation = sanitizeFinalText(entry.selectionExplanation);
+    const sanitizedKeywords = (Array.isArray(entry.item.cand.keywords) ? entry.item.cand.keywords.slice(0, 6) : [])
+      .map((k) => sanitizeFinalText(k))
+      .filter((k) => k && findForbiddenTermViolations(k, detBrief.forbiddenTerms).length === 0);
+
+    const builtHl: HighlightRecord = {
       id: `hl_${crypto.randomUUID().slice(0, 8)}`,
       projectId,
       startTime,
       endTime,
       duration: finalDuration,
-      title: entry.title,
-      hookHeadline: entry.hookHeadline,
-      description: entry.item.cand.description.trim(),
+      title: sanitizedTitle,
+      hookHeadline: sanitizedHook,
+      description: sanitizedDesc,
       categoryId: category.id,
       categoryName: category.name,
       secondaryCategoryName: entry.item.cand.secondaryCategoryName?.trim() || null,
-      selectionExplanation: entry.selectionExplanation,
-      keywords: Array.isArray(entry.item.cand.keywords) ? entry.item.cand.keywords.slice(0, 6) : [],
+      selectionExplanation: sanitizedExplanation,
+      keywords: sanitizedKeywords,
       criteriaBreakdown: entry.breakdown,
       status: entry.breakdown.totalScore >= 75 ? 'selected' : 'candidate',
       editingProfile: entry.editingProfile,
-      subtitleStyle: entry.subtitleStyle,
-      highlightColor: entry.highlightColor,
-      cropMode: entry.cropMode,
-      dynamicZoom: entry.dynamicZoom,
+      subtitleStyle: finalSubStyle,
+      highlightColor: finalColor,
+      cropMode: finalCropMode,
+      dynamicZoom: finalCropMode === 'fit-blur' ? false : entry.dynamicZoom,
+      jumpCutPacing: finalJumpCut,
       normalizeAudio: EDITING_PROFILES[entry.editingProfile]?.normalizeAudio ?? profileSpec.normalizeAudio,
       watermarkEnabled: settings.enableWatermarkByDefault,
+      logoEnabled: true,
+      ctaOverlayEnabled:
+        detBrief.approvedCopyOnly || /\bengagement\s+bait\b/i.test(brief || '')
+          ? false
+          : settings.enableCtaOverlayByDefault !== false,
       renderedVideoUrl: null,
       qcReport: null,
-      sfxMode: entry.sfxMode,
-      hookSfx: entry.hookSfx,
-      thumbnailText: fallbackThumbCopy.text,
+      bgmVibe: finalBgm,
+      sfxMode: finalSfxMode,
+      hookSfx: finalCameraHookSfx,
+      thumbnailText: sanitizeFinalText(fallbackThumbCopy.text),
       thumbnailEmojis: fallbackThumbCopy.emojis,
       thumbnailStyle: resolvedThumbStyle,
+    };
+    builtHl.youtubeIntelligence = buildHighlightYoutubeIntelligence({
+      highlight: builtHl,
+      transcript,
+      brief,
     });
+    results.push(builtHl);
   }
+
+  await enrichHighlightsWithAiCameraFocus({
+    projectId,
+    highlights: results,
+    sourcePath,
+    metadata,
+    transcript,
+    brief,
+  });
 
   return results;
 }

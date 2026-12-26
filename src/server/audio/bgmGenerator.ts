@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import type { BgmVibe, HighlightRecord } from '../../types/studio';
-import { DATA_ROOT } from '../db';
+import { extractDeterministicBriefSignals } from '../../utils/briefSignals';
+import { DATA_ROOT, store } from '../db';
 
 const BGM_CACHE_DIR = path.join(DATA_ROOT, 'bgm_cache');
-const BGM_VERSION = 'v1';
+const BGM_VERSION = 'v2';
 
 const SAMPLE_RATE = 44100;
 
@@ -14,23 +15,26 @@ export function resolveHighlightBgmVibe(
   highlight: Pick<HighlightRecord, 'bgmVibe' | 'editingProfile' | 'categoryId'>,
   brief?: string
 ): ResolvedBgmVibe {
+  const signals = extractDeterministicBriefSignals(brief);
+  if (signals.noExternalMusic || signals.preferredBgmVibe === 'none') {
+    if (!highlight.bgmVibe || highlight.bgmVibe === 'auto' || highlight.bgmVibe === 'none') {
+      return 'none';
+    }
+  }
+
   if (highlight.bgmVibe && highlight.bgmVibe !== 'auto') {
     return highlight.bgmVibe;
   }
 
-  const lowerBrief = (brief || '').toLowerCase();
-  if (
-    /\b(no background music|no music|voice only|no bgm|raw audio only|sans musique)\b/.test(
-      lowerBrief
-    )
-  ) {
-    return 'none';
+  if (signals.preferredBgmVibe && signals.preferredBgmVibe !== 'auto') {
+    return signals.preferredBgmVibe;
   }
 
+  const lowerBrief = (brief || '').toLowerCase();
   if (/\b(holiday|santa|gift|fun|sweet|comedy|cheerful|party|happy|upbeat)\b/.test(lowerBrief)) {
     return highlight.editingProfile === 'Cinematic' ? 'cinematic-warm' : 'upbeat-pop';
   }
-  if (/\b(hype|energetic|fast|gaming|trap|workout|viral)\b/.test(lowerBrief)) {
+  if (/\b(hype|energetic|fast|gaming|trap|workout)\b/.test(lowerBrief)) {
     return 'hype-beat';
   }
 
@@ -229,6 +233,68 @@ function addSoftKick(
   }
 }
 
+function addSnareClap(
+  left: Float32Array,
+  right: Float32Array,
+  startSec: number,
+  gain: number,
+  rand: () => number
+): void {
+  const startIdx = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
+  const len = Math.floor(0.17 * SAMPLE_RATE);
+  const endIdx = Math.min(left.length, startIdx + len);
+  let lpL = 0;
+  let lpR = 0;
+  for (let i = startIdx; i < endIdx; i++) {
+    const t = (i - startIdx) / SAMPLE_RATE;
+    const toneEnv = Math.exp(-t * 38);
+    const body = Math.sin(2 * Math.PI * (185 + 75 * Math.exp(-t * 50)) * t) * toneEnv * 0.45;
+    // Layered clap micro-bursts (0ms, 11ms, 22ms) + crisp noise tail
+    const burst =
+      Math.exp(-t * 140) * 0.6 +
+      (t > 0.011 ? Math.exp(-(t - 0.011) * 120) * 0.5 : 0) +
+      (t > 0.022 ? Math.exp(-(t - 0.022) * 28) * 0.85 : 0);
+    const nL = rand();
+    const nR = rand();
+    lpL = lpL + 0.35 * (nL - lpL);
+    lpR = lpR + 0.35 * (nR - lpR);
+    left[i] += (body + (nL - lpL * 0.6) * burst * 0.65) * gain;
+    right[i] += (body + (nR - lpR * 0.6) * burst * 0.65) * gain;
+  }
+}
+
+function addWarmPad(
+  left: Float32Array,
+  right: Float32Array,
+  startSec: number,
+  durSec: number,
+  midiNotes: number[],
+  gain: number
+): void {
+  const startIdx = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
+  const endIdx = Math.min(left.length, Math.floor((startSec + durSec) * SAMPLE_RATE));
+  const totalLen = endIdx - startIdx;
+  if (totalLen <= 0) return;
+
+  for (let nIdx = 0; nIdx < midiNotes.length; nIdx++) {
+    const freq = midiToHz(midiNotes[nIdx]);
+    const detune = nIdx % 2 === 0 ? 1.003 : 0.997;
+    const att = Math.max(1, Math.floor(Math.min(0.28, durSec * 0.25) * SAMPLE_RATE));
+    const rel = Math.max(1, Math.floor(Math.min(0.32, durSec * 0.25) * SAMPLE_RATE));
+    for (let i = startIdx; i < endIdx; i++) {
+      const local = i - startIdx;
+      const t = local / SAMPLE_RATE;
+      let env = 1;
+      if (local < att) env *= local / att;
+      if (totalLen - local < rel) env *= (totalLen - local) / rel;
+      const sL = Math.sin(2 * Math.PI * freq * t) + 0.16 * Math.sin(2 * Math.PI * freq * 2 * t);
+      const sR = Math.sin(2 * Math.PI * freq * detune * t + 0.4) + 0.16 * Math.sin(2 * Math.PI * freq * 2 * t);
+      left[i] += sL * env * gain;
+      right[i] += sR * env * gain;
+    }
+  }
+}
+
 function addSoftShaker(
   left: Float32Array,
   right: Float32Array,
@@ -275,19 +341,21 @@ function synthesizeVibeTrack(vibe: Exclude<ResolvedBgmVibe, 'none'>, outPath: st
     for (let bar = 0; bar < bars; bar++) {
       const p = prog[bar % prog.length];
       const barStart = bar * 4 * beat;
+      addWarmPad(L, R, barStart, 3.9 * beat, [p.chord[0], p.chord[2]], 0.045);
       addRhodesChord(L, R, barStart, 1.85 * beat, p.chord, 0.11);
       addRhodesChord(L, R, barStart + 2.0 * beat, 1.7 * beat, p.chord, 0.085);
-      addWarmBassNote(L, R, barStart, 1.5 * beat, p.bass, 0.22);
-      addWarmBassNote(L, R, barStart + 2.5 * beat, 1.2 * beat, p.bass + 7, 0.16);
+      addWarmBassNote(L, R, barStart, 1.5 * beat, p.bass, 0.24);
+      addWarmBassNote(L, R, barStart + 2.5 * beat, 1.2 * beat, p.bass + 7, 0.17);
 
-      // Gentle pop groove
+      // Studio pop groove: kick + crisp clap + swung 8th hats
       for (let b = 0; b < 4; b++) {
-        if (b === 0 || b === 2) addSoftKick(L, R, barStart + b * beat, 0.26);
-        addSoftShaker(L, R, barStart + (b + 0.5) * beat, 0.055, rand, b % 2 === 0 ? 0.2 : -0.2);
+        if (b === 0 || b === 2) addSoftKick(L, R, barStart + b * beat, 0.3);
+        if (b === 1 || b === 3) addSnareClap(L, R, barStart + b * beat, 0.18, rand);
+        addSoftShaker(L, R, barStart + (b + 0.5) * beat, 0.062, rand, b % 2 === 0 ? 0.22 : -0.22);
       }
     }
 
-    applyWarmLowPassAndLoopSmooth(L, R, 3000);
+    applyWarmLowPassAndLoopSmooth(L, R, 4200);
     writeStereoWav(outPath, L, R);
     return;
   }
@@ -311,31 +379,34 @@ function synthesizeVibeTrack(vibe: Exclude<ResolvedBgmVibe, 'none'>, outPath: st
     for (let bar = 0; bar < bars; bar++) {
       const p = prog[bar % prog.length];
       const barStart = bar * 4 * beat;
+      addWarmPad(L, R, barStart, 3.85 * beat, [p.chord[0], p.chord[2]], 0.038);
       addRhodesChord(L, R, barStart, 3.6 * beat, p.chord, 0.095);
       addWarmBassNote(L, R, barStart, 2.2 * beat, p.bass, 0.22);
       addWarmBassNote(L, R, barStart + 2.5 * beat, 1.3 * beat, p.bass + 5, 0.15);
 
-      addSoftKick(L, R, barStart, 0.22);
-      addSoftKick(L, R, barStart + 2.5 * beat, 0.18);
+      addSoftKick(L, R, barStart, 0.24);
+      addSoftKick(L, R, barStart + 2.5 * beat, 0.19);
+      addSnareClap(L, R, barStart + 1.0 * beat, 0.11, rand);
+      addSnareClap(L, R, barStart + 3.0 * beat, 0.11, rand);
       for (let step = 0; step < 8; step++) {
         addSoftShaker(
           L,
           R,
           barStart + step * 0.5 * beat,
-          step % 2 === 1 ? 0.038 : 0.022,
+          step % 2 === 1 ? 0.042 : 0.022,
           rand,
           step % 2 === 0 ? -0.18 : 0.18
         );
       }
     }
 
-    applyWarmLowPassAndLoopSmooth(L, R, 2200);
+    applyWarmLowPassAndLoopSmooth(L, R, 2600);
     writeStereoWav(outPath, L, R);
     return;
   }
 
   if (vibe === 'hype-beat') {
-    // 124 BPM, 8 bars (~15.484s loop), energetic tight groove
+    // 124 BPM, 8 bars (~15.484s loop), energetic tight trap/gaming groove
     const beat = 60 / 124;
     const bars = 8;
     const totalDur = bars * 4 * beat;
@@ -353,31 +424,34 @@ function synthesizeVibeTrack(vibe: Exclude<ResolvedBgmVibe, 'none'>, outPath: st
     for (let bar = 0; bar < bars; bar++) {
       const p = prog[bar % prog.length];
       const barStart = bar * 4 * beat;
+      addWarmPad(L, R, barStart, 3.85 * beat, [p.chord[0] + 12, p.chord[2] + 12], 0.036);
       addRhodesChord(L, R, barStart, 1.2 * beat, p.chord, 0.105);
       addRhodesChord(L, R, barStart + 1.5 * beat, 1.2 * beat, p.chord, 0.085);
       addRhodesChord(L, R, barStart + 3.0 * beat, 0.85 * beat, p.chord, 0.095);
 
-      addWarmBassNote(L, R, barStart, 1.3 * beat, p.bass, 0.28);
-      addWarmBassNote(L, R, barStart + 1.5 * beat, 1.1 * beat, p.bass, 0.22);
-      addWarmBassNote(L, R, barStart + 3.0 * beat, 0.8 * beat, p.bass + 7, 0.20);
+      addWarmBassNote(L, R, barStart, 1.3 * beat, p.bass, 0.3);
+      addWarmBassNote(L, R, barStart + 1.5 * beat, 1.1 * beat, p.bass, 0.24);
+      addWarmBassNote(L, R, barStart + 3.0 * beat, 0.8 * beat, p.bass + 7, 0.22);
 
-      addSoftKick(L, R, barStart, 0.34);
-      addSoftKick(L, R, barStart + 1.5 * beat, 0.28);
-      addSoftKick(L, R, barStart + 2.75 * beat, 0.25);
+      addSoftKick(L, R, barStart, 0.38);
+      addSoftKick(L, R, barStart + 1.5 * beat, 0.3);
+      addSoftKick(L, R, barStart + 2.75 * beat, 0.26);
+      addSnareClap(L, R, barStart + 1.0 * beat, 0.24, rand);
+      addSnareClap(L, R, barStart + 3.0 * beat, 0.24, rand);
 
-      for (let step = 0; step < 8; step++) {
+      for (let step = 0; step < 16; step++) {
         addSoftShaker(
           L,
           R,
-          barStart + step * 0.5 * beat,
-          step % 2 === 0 ? 0.05 : 0.032,
+          barStart + step * 0.25 * beat,
+          step % 2 === 0 ? 0.048 : 0.022,
           rand,
-          step % 2 === 0 ? 0.25 : -0.25
+          step % 2 === 0 ? 0.24 : -0.24
         );
       }
     }
 
-    applyWarmLowPassAndLoopSmooth(L, R, 3400);
+    applyWarmLowPassAndLoopSmooth(L, R, 4600);
     writeStereoWav(outPath, L, R);
     return;
   }
@@ -400,15 +474,16 @@ function synthesizeVibeTrack(vibe: Exclude<ResolvedBgmVibe, 'none'>, outPath: st
   for (let bar = 0; bar < bars; bar++) {
     const p = prog[bar % prog.length];
     const barStart = bar * 4 * beat;
+    addWarmPad(L, R, barStart, 3.9 * beat, [p.chord[0], p.chord[2], p.chord[3]], 0.055);
     addRhodesChord(L, R, barStart, 3.85 * beat, p.chord, 0.095);
-    addWarmBassNote(L, R, barStart, 3.8 * beat, p.bass, 0.2);
+    addWarmBassNote(L, R, barStart, 3.8 * beat, p.bass, 0.22);
     // Gentle felt arpeggio sparkle
     for (let step = 0; step < 4; step++) {
       addRhodesChord(L, R, barStart + step * beat, 0.9 * beat, [p.chord[step % p.chord.length] + 12], 0.055);
     }
   }
 
-  applyWarmLowPassAndLoopSmooth(L, R, 2500);
+  applyWarmLowPassAndLoopSmooth(L, R, 3000);
   writeStereoWav(outPath, L, R);
 }
 
@@ -421,4 +496,22 @@ export async function ensureBgmTrack(vibe: ResolvedBgmVibe): Promise<string | nu
   }
   synthesizeVibeTrack(vibe, filePath);
   return filePath;
+}
+
+export async function resolveHighlightBgmSource(
+  highlight: Pick<HighlightRecord, 'bgmVibe' | 'editingProfile' | 'categoryId' | 'customBgmId'>,
+  brief?: string
+): Promise<{ wavPath: string | null; vibe: ResolvedBgmVibe; isCustom: boolean }> {
+  const vibe = resolveHighlightBgmVibe(highlight, brief);
+  if (vibe === 'none' || highlight.bgmVibe === 'none') {
+    return { wavPath: null, vibe: 'none', isCustom: false };
+  }
+  if (highlight.customBgmId) {
+    const customAsset = store.getAudioAssetInternal(highlight.customBgmId);
+    if (customAsset && customAsset.kind === 'bgm' && fs.existsSync(customAsset.filePath)) {
+      return { wavPath: customAsset.filePath, vibe, isCustom: true };
+    }
+  }
+  const wavPath = await ensureBgmTrack(vibe);
+  return { wavPath, vibe, isCustom: false };
 }

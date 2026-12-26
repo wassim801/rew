@@ -1,6 +1,12 @@
-import { Check, Download, Image as ImageIcon, Loader2, RefreshCw, Scissors, X } from 'lucide-react';
-import { useState } from 'react';
-import type { HighlightRecord, ProjectRecord } from '../types/studio';
+import { AlertCircle, Check, CopyPlus, Download, FileText, Image as ImageIcon, Layers, Loader2, RefreshCw, Scissors, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  AutoProduceJobState,
+  HighlightRecord,
+  ProjectProductionPlan,
+  ProjectRecord,
+} from '../types/studio';
+import { downloadFileSafely } from '../utils/downloadFile';
 import { formatTimecode, isArabicText } from '../utils/format';
 import type { StudioPage } from '../components/Sidebar';
 
@@ -12,8 +18,10 @@ interface HighlightsPageProps {
     status: HighlightRecord['status']
   ) => Promise<void>;
   onRegenerateThumbnail: (id: string) => Promise<HighlightRecord>;
+  onGenerateAbVariants: (id: string) => Promise<HighlightRecord[]>;
   onOpenInEditor: (highlightId: string) => void;
   onBatchExport: (highlightIds: string[]) => Promise<void>;
+  onRefreshWorkspace: () => Promise<void>;
   onNavigate: (page: StudioPage) => void;
 }
 
@@ -22,17 +30,81 @@ export function HighlightsPage({
   highlights,
   onUpdateHighlightStatus,
   onRegenerateThumbnail,
+  onGenerateAbVariants,
   onOpenInEditor,
   onBatchExport,
+  onRefreshWorkspace,
   onNavigate,
 }: HighlightsPageProps) {
   const [filter, setFilter] = useState<'all' | 'selected' | 'candidate' | 'rejected'>('all');
   const [batchExporting, setBatchExporting] = useState(false);
   const [regeneratingThumbId, setRegeneratingThumbId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [generatingAbId, setGeneratingAbId] = useState<string | null>(null);
+
+  // Phase 3 Orchestrator state
+  const [productionPlan, setProductionPlan] = useState<ProjectProductionPlan | null>(null);
+  const [showPlanDetails, setShowPlanDetails] = useState(false);
+  const [autoJob, setAutoJob] = useState<AutoProduceJobState | null>(null);
+  const [startingAutoProduce, setStartingAutoProduce] = useState(false);
 
   const projectHighlights = project
     ? highlights.filter((h) => h.projectId === project.id)
     : highlights;
+
+  const fetchProductionPlan = useCallback(async () => {
+    if (!project) {
+      setProductionPlan(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}/production-plan`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { plan?: ProjectProductionPlan };
+      if (data.plan) setProductionPlan(data.plan);
+    } catch {
+      // non-fatal
+    }
+  }, [project]);
+
+  useEffect(() => {
+    void fetchProductionPlan();
+    if (!project) {
+      setAutoJob(null);
+      return;
+    }
+    void fetch(`/api/projects/${encodeURIComponent(project.id)}/auto-produce-status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { job?: AutoProduceJobState } | null) => {
+        if (data?.job) setAutoJob(data.job);
+        else setAutoJob(null);
+      })
+      .catch(() => {});
+  }, [project, highlights.length, fetchProductionPlan]);
+
+  useEffect(() => {
+    if (!project || autoJob?.status !== 'running') return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/projects/${encodeURIComponent(project.id)}/auto-produce-status`
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { job?: AutoProduceJobState };
+        if (data.job) {
+          setAutoJob(data.job);
+          if (data.job.status !== 'running') {
+            await onRefreshWorkspace();
+            await fetchProductionPlan();
+          }
+        }
+      } catch {
+        // ignore poll blip
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [project, autoJob?.status, onRefreshWorkspace, fetchProductionPlan]);
 
   const filtered = projectHighlights.filter((h) => {
     if (filter === 'all') return true;
@@ -63,8 +135,24 @@ export function HighlightsPage({
     setRegeneratingThumbId(id);
     try {
       await onRegenerateThumbnail(id);
+    } catch {
+      // Error banner handled in App
     } finally {
       setRegeneratingThumbId(null);
+    }
+  };
+
+  const handleGenerateAb = async (id: string) => {
+    setGeneratingAbId(id);
+    try {
+      const created = await onGenerateAbVariants(id);
+      if (created.length > 0) {
+        onOpenInEditor(created[0].id);
+      }
+    } catch {
+      // Error banner handled in App
+    } finally {
+      setGeneratingAbId(null);
     }
   };
 
@@ -80,25 +168,251 @@ export function HighlightsPage({
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={exportableIds.length === 0 || batchExporting}
-          onClick={handleBatch}
-          className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          {batchExporting ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Rendering & Exporting ({exportableIds.length})...</span>
-            </>
-          ) : (
-            <>
-              <Download className="h-4 w-4" />
-              <span>Batch Export Selected ({exportableIds.length})</span>
-            </>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {project && projectHighlights.length > 0 && (
+            <button
+              type="button"
+              disabled={
+                startingAutoProduce ||
+                autoJob?.status === 'running' ||
+                !project.hasLocalVideoFile
+              }
+              onClick={async () => {
+                setStartingAutoProduce(true);
+                setDownloadError(null);
+                try {
+                  const res = await fetch(
+                    `/api/projects/${encodeURIComponent(project.id)}/auto-produce`,
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        maxClips: 3,
+                        autoFixPackaging: true,
+                        autoExport: true,
+                      }),
+                    }
+                  );
+                  const data = (await res.json()) as {
+                    job?: AutoProduceJobState;
+                    error?: string;
+                  };
+                  if (!res.ok) throw new Error(data.error || 'Auto-produce failed');
+                  if (data.job) {
+                    setAutoJob(data.job);
+                    if (data.job.status === 'completed') {
+                      await onRefreshWorkspace();
+                      await fetchProductionPlan();
+                    }
+                  }
+                } catch (err) {
+                  setDownloadError(
+                    err instanceof Error ? err.message : 'Auto-produce failed'
+                  );
+                } finally {
+                  setStartingAutoProduce(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 rounded-lg border border-blue-500/40 bg-blue-600/15 px-3.5 py-2 text-sm font-medium text-blue-300 transition-colors hover:bg-blue-600/25 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              title={
+                project.hasLocalVideoFile
+                  ? 'Auto-upgrade packaging, trim dead air, render 9:16 MP4, export SEO pack, and save Production Report for top 3 clips'
+                  : 'Attach local MP4 first to auto-produce clips'
+              }
+            >
+              {startingAutoProduce || autoJob?.status === 'running' ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>
+                    Auto-Producing ({autoJob?.completedClips ?? 0}/{autoJob?.totalClips ?? 3})
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  <span>Auto-Produce Top 3</span>
+                </>
+              )}
+            </button>
           )}
-        </button>
+
+          <button
+            type="button"
+            disabled={exportableIds.length === 0 || batchExporting}
+            onClick={handleBatch}
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            {batchExporting ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Rendering & Exporting ({exportableIds.length})...</span>
+              </>
+            ) : (
+              <>
+                <Download className="h-4 w-4" />
+                <span>Batch Export Selected ({exportableIds.length})</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
+
+      {/* Phase 3 AI Production Orchestrator Strip */}
+      {project && productionPlan && productionPlan.clips.length > 0 && (
+        <section className="rounded-xl border border-slate-800 bg-[#111827] px-5 py-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+                <Layers className="h-4 w-4 text-blue-400" />
+                AI Production Orchestrator
+              </span>
+              <span>
+                Must-Produce:{' '}
+                <strong className="font-mono tabular-nums text-emerald-400">
+                  {productionPlan.clips.filter((c) => c.tier === 'must-produce').length}
+                </strong>
+              </span>
+              <span>
+                Duplicates Flagged:{' '}
+                <strong
+                  className={`font-mono tabular-nums ${
+                    productionPlan.duplicatePairsCount > 0 ? 'text-amber-400' : 'text-slate-200'
+                  }`}
+                >
+                  {productionPlan.duplicatePairsCount}
+                </strong>
+              </span>
+              <span>
+                Packaging Alerts:{' '}
+                <strong
+                  className={`font-mono tabular-nums ${
+                    productionPlan.packagingAlertsCount > 0 ? 'text-amber-400' : 'text-slate-200'
+                  }`}
+                >
+                  {productionPlan.packagingAlertsCount}
+                </strong>
+              </span>
+              <span>
+                Growth Directives:{' '}
+                <strong className="font-mono tabular-nums text-blue-400">
+                  {productionPlan.growthContextSummary.length}
+                </strong>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPlanDetails((v) => !v)}
+                className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                {showPlanDetails ? 'Hide Priority Matrix' : 'Inspect Priority Matrix'}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await downloadFileSafely(
+                      `/api/projects/${encodeURIComponent(project.id)}/production-report/download?format=md`,
+                      `${project.id}-production-report.md`
+                    );
+                  } catch (err) {
+                    setDownloadError(
+                      err instanceof Error ? err.message : 'Failed to download Production Report'
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <FileText className="h-3.5 w-3.5 text-slate-400" />
+                <span>Production Report (.md)</span>
+              </button>
+            </div>
+          </div>
+
+          {autoJob && (
+            <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-100">
+                  {autoJob.status === 'running'
+                    ? autoJob.step
+                    : autoJob.status === 'completed'
+                    ? `Completed automated run (${autoJob.completedClips}/${autoJob.totalClips} clips produced & exported)`
+                    : `Error: ${autoJob.error}`}
+                </span>
+                <span className="font-mono tabular-nums text-slate-400">
+                  {autoJob.completedClips}/{autoJob.totalClips}
+                </span>
+              </div>
+              {autoJob.logs.length > 0 && (
+                <p className="text-[11px] text-slate-400">
+                  {autoJob.logs[autoJob.logs.length - 1]}
+                </p>
+              )}
+            </div>
+          )}
+
+          {showPlanDetails && (
+            <div className="space-y-3 border-t border-slate-800 pt-3">
+              {productionPlan.growthContextSummary.length > 0 && (
+                <div className="space-y-1 text-xs text-slate-300">
+                  {productionPlan.growthContextSummary.map((line, i) => (
+                    <p key={i}>&bull; {line}</p>
+                  ))}
+                </div>
+              )}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2 pr-3 font-medium">Rank</th>
+                      <th className="py-2 pr-3 font-medium">Clip</th>
+                      <th className="py-2 pr-3 font-medium">Tier</th>
+                      <th className="py-2 pr-3 font-medium text-right">Composite</th>
+                      <th className="py-2 pr-3 font-medium text-right">Hook</th>
+                      <th className="py-2 pr-3 font-medium text-right">Dead Air</th>
+                      <th className="py-2 font-medium">Orchestrator Directive</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {productionPlan.clips.map((c) => (
+                      <tr key={c.highlightId} className="hover:bg-slate-900/40">
+                        <td className="py-2 pr-3 font-mono tabular-nums text-slate-400">
+                          #{c.priorityRank}
+                        </td>
+                        <td className="py-2 pr-3 font-medium text-slate-100">{c.title}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <span
+                            className={`font-medium ${
+                              c.tier === 'must-produce'
+                                ? 'text-emerald-400'
+                                : c.tier === 'duplicate-risk'
+                                ? 'text-rose-400'
+                                : 'text-slate-300'
+                            }`}
+                          >
+                            {c.tier}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-200">
+                          {c.compositeScore}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-200">
+                          {c.hookGrade} ({c.hookScore})
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-400">
+                          {c.deadAirSec}s
+                        </td>
+                        <td className="py-2 text-slate-300">{c.recommendedAction}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
@@ -124,6 +438,13 @@ export function HighlightsPage({
         </span>
       </div>
 
+      {downloadError && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>{downloadError}</span>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="rounded-xl border border-slate-800 bg-[#111827] px-6 py-16 text-center">
           <p className="text-base font-medium text-slate-200">No highlights in this view</p>
@@ -138,11 +459,6 @@ export function HighlightsPage({
             const isApproved =
               hl.status === 'selected' || hl.status === 'rendered' || hl.status === 'exported';
             const isRegenBusy = regeneratingThumbId === hl.id;
-            const thumbDownloadHref = hl.thumbnailUrl
-              ? hl.thumbnailUrl.includes('?')
-                ? `${hl.thumbnailUrl}&download=1`
-                : `${hl.thumbnailUrl}?download=1`
-              : null;
 
             return (
               <article
@@ -193,15 +509,38 @@ export function HighlightsPage({
                         <span>{isRegenBusy ? 'Updating...' : 'Redesign'}</span>
                       </button>
 
-                      {thumbDownloadHref && (
-                        <a
-                          href={thumbDownloadHref}
-                          className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300"
+                      {hl.thumbnailUrl && (
+                        <button
+                          type="button"
+                          disabled={downloadingId === hl.id}
+                          onClick={async () => {
+                            setDownloadingId(hl.id);
+                            setDownloadError(null);
+                            try {
+                              await downloadFileSafely(
+                                hl.thumbnailUrl!,
+                                `${hl.id}-cover.jpg`
+                              );
+                            } catch (err) {
+                              setDownloadError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Failed to download highlight cover.'
+                              );
+                            } finally {
+                              setDownloadingId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 disabled:opacity-50"
                           title="Download 9:16 Cover JPG"
                         >
-                          <Download className="h-3 w-3" />
+                          {downloadingId === hl.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
                           <span>JPG</span>
-                        </a>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -211,6 +550,39 @@ export function HighlightsPage({
                     <div className="space-y-1.5 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                         <span className="font-medium text-blue-400">{hl.categoryName}</span>
+                        {hl.variantLabel && (
+                          <span className="rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-purple-300">
+                            {hl.variantLabel}
+                          </span>
+                        )}
+                        {hl.complianceAudit && (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                              hl.complianceAudit.passed
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                            }`}
+                          >
+                            <ShieldCheck className="h-3 w-3" />
+                            <span>Brief {hl.complianceAudit.score}/100</span>
+                          </span>
+                        )}
+                        {hl.youtubeIntelligence && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                            title={`${hl.youtubeIntelligence.hookEvaluation.formula} · Package ${hl.youtubeIntelligence.packageAudit.score}/100`}
+                          >
+                            <span>
+                              Hook {hl.youtubeIntelligence.hookEvaluation.grade} (
+                              {hl.youtubeIntelligence.hookEvaluation.score})
+                            </span>
+                            {hl.youtubeIntelligence.editDecisionPlan.deadAirSec > 0 && (
+                              <span className="text-sky-200">
+                                · EDL -{hl.youtubeIntelligence.editDecisionPlan.deadAirSec.toFixed(1)}s
+                              </span>
+                            )}
+                          </span>
+                        )}
                         {hl.secondaryCategoryName && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -226,6 +598,17 @@ export function HighlightsPage({
                         <span aria-hidden="true">·</span>
                         <span>
                           {hl.editingProfile} / {hl.subtitleStyle}
+                          {hl.hookStyle && hl.hookStyle !== 'auto' ? ` · hook: ${hl.hookStyle}` : ''}
+                          {hl.cropMode === 'ai-dynamic-focus'
+                            ? ` · AI Focus${hl.focusKeyframes?.length ? ` (${hl.focusKeyframes.length} shots)` : ''}`
+                            : hl.cropMode === 'split-screen'
+                            ? ` · Split-Screen${hl.focusKeyframes?.length ? ` (${hl.focusKeyframes.length} beats)` : ''}`
+                            : hl.cropMode === 'pip-focus'
+                            ? ` · PiP Focus${hl.focusKeyframes?.length ? ` (${hl.focusKeyframes.length} beats)` : ''}`
+                            : ''}
+                          {hl.jumpCutPacing && hl.jumpCutPacing !== 'auto'
+                            ? ` · jump-cut: ${hl.jumpCutPacing}`
+                            : ''}
                           {hl.transitionStyle && hl.transitionStyle !== 'auto' ? ` · ${hl.transitionStyle}` : ''}
                           {hl.bgmVibe && hl.bgmVibe !== 'auto' ? ` · music: ${hl.bgmVibe}` : ''}
                           {hl.sfxMode && hl.sfxMode !== 'auto' ? ` · sfx: ${hl.sfxMode}` : ''}
@@ -310,7 +693,7 @@ export function HighlightsPage({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() =>
@@ -339,6 +722,28 @@ export function HighlightsPage({
                         >
                           <X className="h-4 w-4" />
                         </button>
+
+                        {!hl.parentHighlightId && (
+                          <button
+                            type="button"
+                            disabled={generatingAbId === hl.id}
+                            onClick={() => handleGenerateAb(hl.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 px-3 py-2 text-xs font-medium text-purple-300 hover:bg-purple-500/20 disabled:opacity-50 whitespace-nowrap"
+                            title="Render 3 A/B Hook Variants with distinct opening hooks & styles"
+                          >
+                            {generatingAbId === hl.id ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                <span>Rendering A/B...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CopyPlus className="h-3.5 w-3.5" />
+                                <span>3 A/B Variants</span>
+                              </>
+                            )}
+                          </button>
+                        )}
 
                         <button
                           type="button"

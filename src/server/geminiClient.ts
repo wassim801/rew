@@ -42,6 +42,39 @@ export function getGeminiClient(): GoogleGenAI {
   return cachedClient;
 }
 
+export function extractRetryDelayMs(err: unknown): number | null {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  // Match "Please retry in 6h24m47.628s" or "Please retry in 42.3s"
+  const humanMatch = raw.match(/retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s/i);
+  if (humanMatch) {
+    const hours = Number(humanMatch[1] || 0);
+    const mins = Number(humanMatch[2] || 0);
+    const secs = Number(humanMatch[3] || 0);
+    const totalMs = Math.round((hours * 3600 + mins * 60 + secs) * 1000);
+    if (Number.isFinite(totalMs) && totalMs > 0) return totalMs;
+  }
+  // Match JSON "retryDelay": "42s"
+  const jsonMatch = raw.match(/"retryDelay"\s*:\s*"([\d.]+)s"/i);
+  if (jsonMatch) {
+    const secs = Number(jsonMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  }
+  return null;
+}
+
+export function isDailyQuotaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  const hasQuotaHint =
+    msg.includes('per day') ||
+    msg.includes('requests per day') ||
+    msg.includes('daily limit') ||
+    msg.includes('generaterequestsperday');
+  if (hasQuotaHint) return true;
+  const delayMs = extractRetryDelayMs(err);
+  if (delayMs !== null && delayMs >= 15 * 60 * 1000) return true;
+  return false;
+}
+
 export function isTransientGeminiError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -122,6 +155,13 @@ export function formatGeminiError(err: unknown): string {
     return 'Gemini AI service is temporarily experiencing high demand (503). Completed stages and audio chunks are saved—please wait a moment and click Retry to resume.';
   }
   if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    if (isDailyQuotaError(err)) {
+      const retryMs = extractRetryDelayMs(err);
+      const waitNote = retryMs
+        ? ` (resets in ~${Math.max(1, Math.ceil(retryMs / (60 * 60 * 1000)))}h)`
+        : '';
+      return `Gemini API daily free-tier quota reached (429)${waitNote}. Completed stages and audio chunks are preserved—resume after the quota resets or switch to a higher-tier key.`;
+    }
     return 'Gemini API rate limit reached (429). Completed stages and chunks are preserved—wait 30–60 seconds and click Retry to resume.';
   }
   if (lower.includes('504') || lower.includes('deadline_exceeded') || lower.includes('timed out')) {
@@ -159,7 +199,7 @@ export async function withRetry<T>(
       console.log(
         `[Gemini] ${label} attempt ${attempt + 1}/${maxRetries + 1} interrupted (${reason}) after ${Date.now() - t0}ms`
       );
-      if (!isTransientGeminiError(err) || attempt === maxRetries) {
+      if (!isTransientGeminiError(err) || isDailyQuotaError(err) || attempt === maxRetries) {
         throw err;
       }
       await jitteredDelayMs(baseDelayMs, attempt);
@@ -193,11 +233,11 @@ export async function withModelFallback<T>(
     // Prefer models not currently in cooldown so healthy fallback models answer immediately
     const healthy = models.filter((m) => !isModelInCooldown(m));
     const cooled = models.filter((m) => isModelInCooldown(m));
-    const orderedModels = healthy.length > 0 ? [...healthy, ...cooled] : models;
+    const orderedModels = healthy.length > 0 ? healthy : cooled;
 
     for (let i = 0; i < orderedModels.length; i++) {
       const model = orderedModels[i];
-      // Skip cooled-down models in round 0 if a healthy candidate already exists unless all healthy fail
+      // Avoid hammering cooled-down models when healthy candidates exist
       const retriesForModel = isModelInCooldown(model) ? 0 : 1;
       try {
         const res = await withRetry(
@@ -214,13 +254,25 @@ export async function withModelFallback<T>(
           throw err;
         }
         const reason = classifyTransientReason(err);
-        markModelCooldown(model, reason.startsWith('429') ? 120000 : 90000);
+        const daily = isDailyQuotaError(err);
+        const retryMs = extractRetryDelayMs(err);
+        const cooldownMs = daily
+          ? Math.min(Math.max(retryMs ?? 30 * 60 * 1000, 10 * 60 * 1000), 60 * 60 * 1000)
+          : reason.startsWith('429')
+          ? 120000
+          : 90000;
+        markModelCooldown(model, cooldownMs);
         if (i < orderedModels.length - 1) {
           console.log(
-            `[Gemini] ${label} routing next attempt from ${model} to ${orderedModels[i + 1]} (${reason}).`
+            `[Gemini] ${label} routing next attempt from ${model} to ${orderedModels[i + 1]} (${daily ? 'daily quota exhausted' : reason}).`
           );
         }
       }
+    }
+
+    // If every candidate model is exhausted for the day, fail fast instead of looping
+    if (lastError && isDailyQuotaError(lastError) && models.every((m) => isModelInCooldown(m))) {
+      throw lastError;
     }
   }
 

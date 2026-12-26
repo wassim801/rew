@@ -266,14 +266,15 @@ export const EDITING_PROFILES: Record<EditingProfileId, EditingProfileSpec> = {
   Gaming: {
     id: 'Gaming',
     label: 'Gaming',
-    description: 'Center-action crop with high-visibility uppercase-accented captions and punchy audio leveling.',
+    description:
+      'Viral streamer split-screen (facecam top, gameplay bottom), dynamic white-and-yellow captions, fast jump-cuts, zero blurred backgrounds.',
     subtitlePreset: 'karaoke-pop',
-    highlightColorHex: '#22C55E',
+    highlightColorHex: '#FACC15',
     allowDynamicZoom: true,
-    fadeTransitionSec: 0.1,
-    cropMode: 'center',
+    fadeTransitionSec: 0.08,
+    cropMode: 'split-screen',
     normalizeAudio: true,
-    paceNote: 'Keeps HUD and gameplay focal region centered in 9:16.',
+    paceNote: 'Stacks streamer facecam on top and crisp gameplay on bottom with zero blurred filler.',
   },
   Travel: {
     id: 'Travel',
@@ -298,6 +299,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   defaultHighlightColor: '#3B82F6',
   watermarkText: 'ClipForge Studio',
   enableWatermarkByDefault: false,
+  ctaOverlayText: 'LIKE & SUBSCRIBE',
+  enableCtaOverlayByDefault: true,
   defaultLanguageHint: 'auto',
   customCategories: [],
 };

@@ -1,4 +1,4 @@
-import { ArrowRight, RefreshCw, Save } from 'lucide-react';
+import { ArrowRight, RefreshCw, Save, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type {
   CategoryConfig,
@@ -106,6 +106,25 @@ export function ContentAnalysisPage({
   }
 
   const { analysis, metadata, scenes, transcript } = project;
+  const briefPlan = analysis.briefPlan;
+  const quickBriefPresets = [
+    {
+      label: 'Gaming Split-Screen',
+      text: 'Create a Viral Gaming Split-Screen Short with streamer facecam on top, gameplay on bottom, dynamic white-and-yellow subtitles, fast-paced editing, and a strong opening hook. No blurred backgrounds or generic gaming templates.',
+    },
+    {
+      label: 'Brand & @Tags',
+      text: 'NO RAW REPOSTS: Mix & match across clips into 5+ viral edits. Show the product clearly in EVERY clip, keep voice natural (never alter speed/pitch), use tight jump cuts, and tag @brand on TikTok & Instagram Reels with #BrandCampaign.',
+    },
+    {
+      label: 'Split / PiP Reaction',
+      text: 'Prioritize dual reactions and product reveals using split-screen or picture-in-picture focus, energetic zoom punches, and bold karaoke captions.',
+    },
+    {
+      label: 'Clean Edu / Slides',
+      text: 'Extract complete 20-45s actionable steps, keep slides uncropped (fit-blur), clean subtitles, and calm background groove.',
+    },
+  ];
 
   const handleSaveOverride = async () => {
     setSaving(true);
@@ -192,12 +211,32 @@ export function ContentAnalysisPage({
                 Secondary & Overlapping Categories
               </h4>
               <div className="divide-y divide-slate-800/80">
-                {analysis.secondaryCategories.map((sc) => (
-                  <div key={sc.categoryId} className="py-2 first:pt-0 last:pb-0">
+                {Array.from(
+                  analysis.secondaryCategories
+                    .reduce((map, sc) => {
+                      const prev = map.get(sc.categoryId);
+                      if (!prev) {
+                        map.set(sc.categoryId, { ...sc });
+                      } else {
+                        prev.confidence = Math.max(prev.confidence, sc.confidence);
+                        if (sc.rationale && !prev.rationale?.includes(sc.rationale)) {
+                          prev.rationale = prev.rationale
+                            ? `${prev.rationale} ${sc.rationale}`
+                            : sc.rationale;
+                        }
+                      }
+                      return map;
+                    }, new Map<string, (typeof analysis.secondaryCategories)[number]>())
+                    .values()
+                ).map((sc, idx) => (
+                  <div key={`${sc.categoryId}-${idx}`} className="py-2 first:pt-0 last:pb-0">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-slate-200">{sc.categoryName}</span>
                       <span className="font-mono tabular-nums text-slate-400">
-                        {sc.confidence}% match
+                        {sc.confidence > 0 && sc.confidence <= 1
+                          ? sc.confidence * 100
+                          : sc.confidence}
+                        % match
                       </span>
                     </div>
                     {sc.rationale && (
@@ -209,19 +248,267 @@ export function ContentAnalysisPage({
             </div>
           )}
 
-          <div className="border-t border-slate-800 pt-4 space-y-2">
-            {(project.brief || analysis.briefInterpretation) && (
-              <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 p-3 space-y-1.5 mb-3">
+          <div className="border-t border-slate-800 pt-4 space-y-3">
+            {(project.brief || analysis.briefInterpretation || briefPlan) && (
+              <div className="rounded-xl border border-blue-500/25 bg-blue-500/5 p-4 space-y-3 mb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-300">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>AI Consigne &amp; Campaign Brief Breakdown</span>
+                  </span>
+                  {briefPlan?.editingDirectives?.preserveVoiceIntegrity && (
+                    <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+                      Voice Integrity Locked
+                    </span>
+                  )}
+                </div>
+
                 {project.brief && (
-                  <div className="text-xs text-slate-300">
-                    <span className="font-semibold text-blue-300">Your Consigne: </span>
+                  <div className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-xs text-slate-300 leading-relaxed">
+                    <span className="font-medium text-slate-200">Brief Input: </span>
                     {project.brief}
                   </div>
                 )}
+
                 {analysis.briefInterpretation && (
-                  <div className="text-xs text-slate-300">
-                    <span className="font-semibold text-emerald-300">AI Editorial Plan: </span>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    <span className="font-semibold text-emerald-300">AI Strategy: </span>
                     {analysis.briefInterpretation}
+                  </p>
+                )}
+
+                {briefPlan && (
+                  <div className="grid gap-3 pt-1 sm:grid-cols-2 text-xs">
+                    {(briefPlan.mustShowOnScreen.length > 0 || briefPlan.mustIncludeTopics.length > 0) && (
+                      <div className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-200">
+                          Selection &amp; Visual Requirements
+                        </div>
+                        {briefPlan.mustShowOnScreen.length > 0 && (
+                          <p className="text-[11px] text-slate-300">
+                            <span className="text-blue-300 font-medium">Must Show: </span>
+                            {briefPlan.mustShowOnScreen.join(' · ')}
+                          </p>
+                        )}
+                        {briefPlan.mustIncludeTopics.length > 0 && (
+                          <p className="text-[11px] text-slate-300">
+                            <span className="text-blue-300 font-medium">Topics: </span>
+                            {briefPlan.mustIncludeTopics.join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {briefPlan.forbiddenRules.length > 0 && (
+                      <div className="rounded-lg border border-rose-500/20 bg-rose-500/5 p-2.5 space-y-1">
+                        <div className="text-[11px] font-semibold text-rose-300">
+                          Compliance &amp; Forbidden Rules
+                        </div>
+                        <ul className="space-y-0.5 text-[11px] text-slate-300">
+                          {briefPlan.forbiddenRules.map((rule, idx) => (
+                            <li key={idx}>• {rule}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-200">
+                        Auto Editing &amp; Pacing Directives
+                      </div>
+                      <p className="font-mono text-[11px] text-slate-300 leading-relaxed">
+                        Framing: {briefPlan.editingDirectives.preferredCropMode || 'auto'} · Pacing:{' '}
+                        {briefPlan.editingDirectives.preferredJumpCutPacing || 'auto'} · Music:{' '}
+                        {briefPlan.editingDirectives.preferredBgmVibe || 'auto'} · SFX:{' '}
+                        {briefPlan.editingDirectives.preferredSfxMode || 'auto'}
+                        {(briefPlan.editingDirectives.targetMinDurationSec ||
+                          briefPlan.editingDirectives.targetMaxDurationSec) && (
+                          <>
+                            {' '}
+                            · Length:{' '}
+                            {briefPlan.editingDirectives.targetMinDurationSec ?? 15}–
+                            {briefPlan.editingDirectives.targetMaxDurationSec ?? 45}s
+                          </>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-200">
+                        Social Tagging &amp; Caption Rules
+                      </div>
+                      <div className="space-y-0.5 text-[11px] text-slate-300">
+                        {briefPlan.socialTags.requiredDisclosureHashtag && (
+                          <p>
+                            <span className="text-slate-400">FTC Disclosure: </span>
+                            <span className="font-mono tabular-nums text-amber-300">
+                              {briefPlan.socialTags.requiredDisclosureHashtag}
+                              {briefPlan.socialTags.disclosureOnOwnLine ? ' (own line' : ' ('}
+                              {typeof briefPlan.socialTags.maxAdditionalHashtags === 'number'
+                                ? `${briefPlan.socialTags.disclosureOnOwnLine ? ', ' : ''}max +${briefPlan.socialTags.maxAdditionalHashtags} tags`
+                                : ''}
+                              {')'}
+                            </span>
+                          </p>
+                        )}
+                        {(briefPlan.socialTags.requiredCta || briefPlan.socialTags.requiredReleaseDate) && (
+                          <p>
+                            <span className="text-slate-400">Required Copy: </span>
+                            <span className="text-slate-200">
+                              {[briefPlan.socialTags.requiredCta, briefPlan.socialTags.requiredReleaseDate]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.captionLanguageOverride && (
+                          <p>
+                            <span className="text-slate-400">Caption Language: </span>
+                            <span className="text-slate-200">{briefPlan.socialTags.captionLanguageOverride}</span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.tiktokMentions.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">
+                              TikTok{briefPlan.socialTags.optionalOfficialTags ? ' (Optional)' : ''}:{' '}
+                            </span>
+                            <span className="font-mono text-blue-300">
+                              {briefPlan.socialTags.tiktokMentions.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.reelsMentions.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">
+                              IG Reels{briefPlan.socialTags.optionalOfficialTags ? ' (Optional)' : ''}:{' '}
+                            </span>
+                            <span className="font-mono text-blue-300">
+                              {briefPlan.socialTags.reelsMentions.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.shortsMentions.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">
+                              YT Shorts{briefPlan.socialTags.optionalOfficialTags ? ' (Optional)' : ''}:{' '}
+                            </span>
+                            <span className="font-mono text-blue-300">
+                              {briefPlan.socialTags.shortsMentions.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.xMentions && briefPlan.socialTags.xMentions.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">
+                              X{briefPlan.socialTags.optionalOfficialTags ? ' (Optional)' : ''}:{' '}
+                            </span>
+                            <span className="font-mono text-blue-300">
+                              {briefPlan.socialTags.xMentions.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.facebookMentions && briefPlan.socialTags.facebookMentions.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">
+                              FB Reels{briefPlan.socialTags.optionalOfficialTags ? ' (Optional)' : ''}:{' '}
+                            </span>
+                            <span className="font-mono text-blue-300">
+                              {briefPlan.socialTags.facebookMentions.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.requiredHashtags.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">Hashtags: </span>
+                            <span className="font-mono text-emerald-300">
+                              {briefPlan.socialTags.requiredHashtags.join(' ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.requiredCampaignLine && (
+                          <p>
+                            <span className="text-slate-400">Campaign Line: </span>
+                            <span className="font-mono text-emerald-300">
+                              &ldquo;{briefPlan.socialTags.requiredCampaignLine}&rdquo;
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.requiredBrandTerms && briefPlan.socialTags.requiredBrandTerms.length > 0 && (
+                          <p>
+                            <span className="text-slate-400">Required Terms: </span>
+                            <span className="font-mono text-emerald-300">
+                              {briefPlan.socialTags.requiredBrandTerms.map((t) => `"${t}"`).join(', ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.forbiddenTerms && briefPlan.socialTags.forbiddenTerms.length > 0 && (
+                          <p>
+                            <span className="text-rose-300">Forbidden Terms: </span>
+                            <span className="font-mono text-rose-200">
+                              {briefPlan.socialTags.forbiddenTerms.map((t) => `"${t}"`).join(', ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.noLinksInCaptions ? (
+                          <p>
+                            <span className="text-slate-400">Caption Links: </span>
+                            <span className="font-mono text-amber-300">No links allowed</span>
+                          </p>
+                        ) : briefPlan.socialTags.requiredDomain ? (
+                          <p>
+                            <span className="text-slate-400">Website Direct: </span>
+                            <span className="font-mono text-blue-300">{briefPlan.socialTags.requiredDomain}</span>
+                          </p>
+                        ) : null}
+                        {briefPlan.socialTags.approvedCopyOnly && (
+                          <p>
+                            <span className="text-slate-400">Copy Mode: </span>
+                            <span className="font-mono text-amber-300">Approved Lists Only</span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.bannedTags.length > 0 && (
+                          <p>
+                            <span className="text-rose-300">Banned: </span>
+                            <span className="font-mono text-rose-200">
+                              {briefPlan.socialTags.bannedTags.join(', ')}
+                            </span>
+                          </p>
+                        )}
+                        {briefPlan.socialTags.tiktokMentions.length === 0 &&
+                          briefPlan.socialTags.reelsMentions.length === 0 &&
+                          briefPlan.socialTags.shortsMentions.length === 0 &&
+                          briefPlan.socialTags.requiredHashtags.length === 0 &&
+                          !briefPlan.socialTags.requiredDisclosureHashtag &&
+                          !briefPlan.socialTags.requiredReleaseDate &&
+                          !briefPlan.socialTags.requiredCta &&
+                          !briefPlan.socialTags.requiredCampaignLine &&
+                          !briefPlan.socialTags.requiredDomain &&
+                          !(briefPlan.socialTags.forbiddenTerms && briefPlan.socialTags.forbiddenTerms.length > 0) &&
+                          briefPlan.socialTags.bannedTags.length === 0 && (
+                            <p className="text-slate-400">
+                              Auto-matched platform titles, descriptions, and topic hashtags on export.
+                            </p>
+                          )}
+                      </div>
+                    </div>
+
+                    {briefPlan.hookAngles.length > 0 && (
+                      <div className="sm:col-span-2 rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 space-y-1">
+                        <div className="text-[11px] font-semibold text-slate-200">
+                          AI Hook &amp; Clip Angles Extracted from Footage + Brief
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {briefPlan.hookAngles.map((angle, idx) => (
+                            <span
+                              key={idx}
+                              className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
+                            >
+                              {angle}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -230,7 +517,7 @@ export function ContentAnalysisPage({
               Main Topics: <span className="text-slate-200">{analysis.mainTopics.join(' · ') || 'General'}</span>
             </div>
             <div className="text-xs text-slate-400">
-              Structure & Confidence Notes:{' '}
+              Structure &amp; Confidence Notes:{' '}
               <span className="text-slate-300">{analysis.uncertaintyNotes}</span>
             </div>
           </div>
@@ -278,16 +565,30 @@ export function ContentAnalysisPage({
               </select>
             </label>
 
-            <label className="block text-xs font-medium text-slate-300">
-              AI Consigne / Creative Brief
-              <textarea
-                rows={3}
-                value={editedBrief}
-                onChange={(e) => setEditedBrief(e.target.value)}
-                placeholder="Instructions for how AI should select highlights and style edits..."
-                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-              />
-            </label>
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-300">
+                AI Consigne / Campaign Brief (Rules, Edits &amp; Social Tags)
+                <textarea
+                  rows={4}
+                  value={editedBrief}
+                  onChange={(e) => setEditedBrief(e.target.value)}
+                  placeholder="Instructions for clip selection, visual rules, pacing, TikTok @tags, IG @tags, banned tags..."
+                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                />
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {quickBriefPresets.map((tpl) => (
+                  <button
+                    key={tpl.label}
+                    type="button"
+                    onClick={() => setEditedBrief(tpl.text)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:border-blue-500/60 hover:text-slate-100"
+                  >
+                    + {tpl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -298,7 +599,7 @@ export function ContentAnalysisPage({
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-800 disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? 'Saving...' : 'Save Override'}</span>
+              <span>{saving ? 'Analyzing Brief...' : 'Save & Analyze Brief'}</span>
             </button>
 
             <button

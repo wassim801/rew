@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import type { TranscriptSegment } from '../../types/studio';
+import type { TranscriptSegment, WordTimestamp } from '../../types/studio';
 import { PROJECTS_DIR, resolveSafePath } from '../db';
 import {
   clearModelCooldown,
@@ -62,6 +62,86 @@ export interface AlignedSubtitleCue {
   end: number;
   speaker: string;
   text: string;
+  words?: WordTimestamp[];
+}
+
+const ALIGN_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          start: { type: Type.NUMBER },
+          end: { type: Type.NUMBER },
+          speaker: { type: Type.STRING },
+          text: { type: Type.STRING },
+          words: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                word: { type: Type.STRING },
+                start: { type: Type.NUMBER },
+                end: { type: Type.NUMBER },
+              },
+              required: ['word', 'start', 'end'],
+            },
+          },
+        },
+        required: ['start', 'end', 'speaker', 'text', 'words'],
+      },
+    },
+  },
+  required: ['segments'],
+};
+
+function normalizeCueWords(
+  rawWords: Array<{ word?: string; start?: number; end?: number }> | undefined,
+  text: string,
+  cueStart: number,
+  cueEnd: number
+): WordTimestamp[] {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+  const dur = Math.max(0.15, cueEnd - cueStart);
+
+  if (Array.isArray(rawWords) && rawWords.length > 0) {
+    const valid: WordTimestamp[] = [];
+    let cursor = cueStart;
+    for (const w of rawWords) {
+      const label = String(w.word || '').trim();
+      if (!label) continue;
+      const ws = Math.max(cursor, Math.min(cueEnd - 0.04, Number(w.start ?? cursor) || cursor));
+      const we = Math.min(cueEnd, Math.max(ws + 0.05, Number(w.end ?? ws + 0.12) || ws + 0.12));
+      valid.push({
+        word: label,
+        start: Number(ws.toFixed(2)),
+        end: Number(we.toFixed(2)),
+      });
+      cursor = we;
+    }
+    if (valid.length > 0) return valid;
+  }
+
+  // Fallback character-weighted distribution within [cueStart, cueEnd]
+  const totalChars = tokens.reduce((acc, w) => acc + Math.max(2, w.length), 0) || 1;
+  const distributed: WordTimestamp[] = [];
+  let cursor = cueStart;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const share = (Math.max(2, token.length) / totalChars) * dur;
+    const ws = cursor;
+    const we = i === tokens.length - 1 ? cueEnd : Math.min(cueEnd, ws + share);
+    distributed.push({
+      word: token,
+      start: Number(ws.toFixed(2)),
+      end: Number(Math.max(ws + 0.04, we).toFixed(2)),
+    });
+    cursor = we;
+  }
+  return distributed;
 }
 
 /**
@@ -338,11 +418,67 @@ export async function alignClipSubtitlesWithAudio(params: {
   if (fs.existsSync(cachePath)) {
     try {
       const cached = JSON.parse(fs.readFileSync(cachePath, 'utf-8')) as AlignedSubtitleCue[];
-      if (Array.isArray(cached) && cached.length > 0) {
+      if (Array.isArray(cached) && cached.length > 0 && cached.every((c) => Array.isArray(c.words) && c.words.length > 0)) {
         return cached;
       }
     } catch {
-      // Rebuild alignment cache if unreadable
+      // Rebuild alignment cache if unreadable or pre-word-level
+    }
+  }
+
+  // Reuse nearby alignment cache if bounds shifted slightly (<=0.6s) during sentence snapping or Auto-Heal
+  if (!overrideCacheKey) {
+    try {
+      const prefix = `subalign_${highlightId}_`;
+      const nearbyFiles = fs.readdirSync(rendersDir).filter((f) => f.startsWith(prefix) && f.endsWith('.json'));
+      for (const file of nearbyFiles) {
+        const m = file.match(/_([0-9.]+)_([0-9.]+)\.json$/);
+        if (!m) continue;
+        const oldStart = Number(m[1]);
+        const oldEnd = Number(m[2]);
+        if (
+          Number.isFinite(oldStart) &&
+          Number.isFinite(oldEnd) &&
+          Math.abs(oldStart - startTime) <= 0.6 &&
+          Math.abs(oldEnd - endTime) <= 0.6
+        ) {
+          const rawCached = JSON.parse(
+            fs.readFileSync(resolveSafePath(rendersDir, file), 'utf-8')
+          ) as AlignedSubtitleCue[];
+          if (
+            Array.isArray(rawCached) &&
+            rawCached.length > 0 &&
+            rawCached.every((c) => Array.isArray(c.words) && c.words.length > 0)
+          ) {
+            const delta = oldStart - startTime;
+            const shifted: AlignedSubtitleCue[] = [];
+            for (const cue of rawCached) {
+              const s = Math.max(0, Number((cue.start + delta).toFixed(2)));
+              const e = Math.min(clipDur, Number((cue.end + delta).toFixed(2)));
+              if (e - s < 0.15) continue;
+              const shiftedWords = (cue.words ?? [])
+                .map((w) => ({
+                  word: w.word,
+                  start: Math.max(s, Number((w.start + delta).toFixed(2))),
+                  end: Math.min(e, Math.max(s + 0.04, Number((w.end + delta).toFixed(2)))),
+                }))
+                .filter((w) => w.end > w.start);
+              shifted.push({
+                ...cue,
+                start: s,
+                end: e,
+                words: shiftedWords.length > 0 ? shiftedWords : normalizeCueWords(undefined, cue.text, s, e),
+              });
+            }
+            if (shifted.length > 0) {
+              fs.writeFileSync(cachePath, JSON.stringify(shifted, null, 2), 'utf-8');
+              return shifted;
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore nearby cache lookup failure and run fresh alignment
     }
   }
 
@@ -415,14 +551,14 @@ export async function alignClipSubtitlesWithAudio(params: {
                   },
                 },
                 {
-                  text: `You are an expert short-form subtitle timecode aligner.
+                  text: `You are an expert short-form subtitle & syllable timecode aligner.
 Listen directly to this ${clipDur.toFixed(2)}-second clip audio (from 0.00s to ${clipDur.toFixed(2)}s).
 ${formatSpeechIntervalsHint(speechIntervals)}
 ${languageHint ? `Language hint: ${languageHint}.` : ''}
 ${overlappingText ? `\nReference transcript (verify/correct against what you actually hear in the audio):\n${overlappingText}` : ''}
 
-Produce tightly voice-synchronized 2 to 5 word subtitle cues:
-- Every cue's start and end MUST match the exact fraction of a second the words are spoken in this audio (0.00 to ${clipDur.toFixed(2)}).
+Produce tightly voice-synchronized 2 to 5 word subtitle cues WITH EXACT WORD-LEVEL TIMESTAMPS:
+- Every cue's start/end and every word's start/end inside \`words[]\` MUST match the exact fraction of a second the word is spoken in this audio (0.00 to ${clipDur.toFixed(2)}).
 - Never extend subtitles across silent pauses. Leave gaps when the speaker pauses.
 - Split long sentences into 2 to 5 word rhythmic cues (~18-24 chars max) that pop on beat with the speaker's voice.
 - Preserve exact spoken language script and identify speakers accurately.
@@ -435,14 +571,21 @@ Return strictly valid JSON matching the schema.`,
                 thinkingLevel: model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
               },
               responseMimeType: 'application/json',
-              responseSchema: TRANSCRIPT_RESPONSE_SCHEMA,
+              responseSchema: ALIGN_RESPONSE_SCHEMA,
             },
           }),
-        'clip-subtitle-align'
+        'clip-subtitle-align',
+        { recoveryRounds: overlappingText ? 1 : 2, roundDelayMs: 1500 }
       );
 
       const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
-        segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
+        segments?: Array<{
+          start: number;
+          end: number;
+          speaker: string;
+          text: string;
+          words?: Array<{ word?: string; start?: number; end?: number }>;
+        }>;
       };
 
       const rawSegs = Array.isArray(parsed.segments) ? parsed.segments : [];
@@ -456,11 +599,14 @@ Return strictly valid JSON matching the schema.`,
         let e = Math.min(clipDur, Math.max(s + 0.25, Number(seg.end) || s + 0.8));
         if (s >= clipDur) break;
         e = Math.min(clipDur, e);
+        const normStart = Number(s.toFixed(2));
+        const normEnd = Number(e.toFixed(2));
         cleaned.push({
-          start: Number(s.toFixed(2)),
-          end: Number(e.toFixed(2)),
+          start: normStart,
+          end: normEnd,
           speaker: (seg.speaker || 'Speaker 1').trim(),
           text,
+          words: normalizeCueWords(seg.words, text, normStart, normEnd),
         });
         prevEnd = e;
       }
@@ -504,13 +650,15 @@ Return strictly valid JSON matching the schema.`,
     for (const grp of groups) {
       const grpChars = grp.join('').length || 1;
       const grpDur = Math.max(0.28, (segDur * grpChars) / totalChars);
-      const cStart = Math.max(0, cursor);
-      const cEnd = Math.min(clipDur, cStart + grpDur);
+      const cStart = Number(Math.max(0, cursor).toFixed(2));
+      const cEnd = Number(Math.max(cStart + 0.25, Math.min(clipDur, cStart + grpDur)).toFixed(2));
+      const grpText = grp.join(' ');
       cues.push({
-        start: Number(cStart.toFixed(2)),
-        end: Number(Math.max(cStart + 0.25, cEnd).toFixed(2)),
+        start: cStart,
+        end: cEnd,
         speaker: seg.speaker || 'Speaker 1',
-        text: grp.join(' '),
+        text: grpText,
+        words: normalizeCueWords(undefined, grpText, cStart, cEnd),
       });
       cursor = cEnd;
     }

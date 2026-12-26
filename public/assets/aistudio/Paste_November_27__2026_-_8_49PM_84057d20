@@ -1,0 +1,1096 @@
+# AI LONG-FORM VIDEO STUDIO
+## Developer-Ready MVP Specification & context.md
+
+**Project:** AI Long-Form Video Studio  
+**Type:** Local-first AI video generation application  
+**Primary purpose:** Convert a user's text prompt into a complete, narrated, edited long-form video.  
+**Target duration:** 30–60+ minutes  
+**Generation mode:** Local execution, free-first  
+**Narration:** Multilingual  
+**Visual style:** Automatically selected based on the subject and prompt  
+**Output:** MP4 video, subtitles, thumbnail, script, and metadata
+
+---
+
+# 1. PRODUCT VISION
+
+Build a personal AI video-production studio that creates complete long-form videos from simple user instructions.
+
+The user should only need to provide an idea, for example:
+
+> Create a 35-minute documentary about the history of artificial intelligence, from its beginnings to modern AI agents. Make it engaging, educational, cinematic, and suitable for YouTube. Narrate in English.
+
+The application should automatically:
+
+1. Understand the user's idea.
+2. Develop and structure the subject.
+3. Research information when the user enables an approved local or online research source.
+4. Write a complete long-form script.
+5. Divide the script into chapters and scenes.
+6. Determine the appropriate visual style.
+7. Generate or source relevant visuals.
+8. Generate natural multilingual narration.
+9. Create synchronized subtitles.
+10. Edit and assemble all scenes.
+11. Perform quality checks.
+12. Export a finished MP4 video.
+
+The user should not need to manually edit the video.
+
+The application must also support reviewing, correcting, and regenerating individual chapters or scenes.
+
+## Main product principle
+
+**One prompt → One complete video project → One final video.**
+
+The production process should be fully automated by default, but the user must retain control over the final result.
+
+---
+
+# 2. IMPORTANT TECHNICAL REALITY
+
+Generating a fully animated, photorealistic 30–60-minute video locally is extremely demanding.
+
+The MVP must therefore use a hybrid visual-production strategy that remains entirely local:
+
+- AI-generated images.
+- Cinematic camera movement applied to images.
+- AI-generated video clips when compatible local models are available.
+- Original motion graphics.
+- Charts, diagrams, and illustrations.
+- Locally available licensed or user-provided footage.
+
+The application must never pretend that a still image is an actual generated video clip.
+
+Every scene should have a visual asset type, and the rendering engine should know how to process it.
+
+The visual engine must support CPU execution where possible, but image and video generation may be extremely slow without a compatible GPU.
+
+Do not promise real-time generation or impose an artificial maximum video duration.
+
+---
+
+# 3. TARGET USERS AND USE CASES
+
+This is a personal production application, not a SaaS platform.
+
+Primary use cases:
+
+- YouTube documentaries.
+- Educational videos.
+- Technology explanations.
+- Business and entrepreneurship.
+- Historical documentaries.
+- Science and discoveries.
+- Biography and storytelling.
+- Motivational videos.
+- News explainers.
+- Travel and lifestyle.
+- Mystery and general storytelling.
+- Other subjects defined by the user's prompt.
+
+The system must not be restricted to a fixed collection of niches.
+
+The AI must infer the most appropriate production format from each idea.
+
+---
+
+# 4. USER EXPERIENCE
+
+## 4.1 Main Dashboard
+
+Create a modern, professional dashboard.
+
+Main navigation:
+
+- Dashboard
+- New Video
+- Projects
+- Video Library
+- Models & Settings
+- System Monitor
+
+Dashboard should display:
+
+- Total projects.
+- Completed videos.
+- Videos currently generating.
+- Failed jobs.
+- Recent projects.
+- Available storage.
+- CPU and RAM utilization.
+- GPU utilization when available.
+
+## 4.2 New Video Creation
+
+The main creation screen should contain:
+
+### Required inputs
+
+**Video idea / prompt**
+
+A large text area where the user describes the video.
+
+Example:
+
+"Create a documentary about how the Roman Empire collapsed."
+
+**Narration language**
+
+Support:
+
+- English
+- French
+- Arabic
+- Tunisian Arabic where the selected voice model supports it
+- Spanish
+- German
+- Italian
+- Portuguese
+- Other languages supported by installed TTS models
+
+The application must maintain a dynamic language capability registry instead of promising that every model supports every language.
+
+**Video duration**
+
+- 5 minutes
+- 10 minutes
+- 15 minutes
+- 20 minutes
+- 30 minutes
+- 45 minutes
+- 60 minutes
+- Custom duration
+
+Default: 30 minutes.
+
+**Visual style**
+
+- Automatic (default)
+- Documentary
+- Cinematic
+- Educational
+- Storytelling
+- Minimalist
+- Motion graphics
+- Historical
+- News-style
+- Mixed
+
+When Automatic is selected, the AI decides which style best suits the content.
+
+### Optional settings
+
+- Target audience.
+- Narration voice.
+- Narration speed.
+- Tone.
+- Aspect ratio.
+- Video resolution.
+- Subtitle language.
+- Background music.
+- Research mode.
+- Chapter count preference.
+- Visual generation intensity.
+- User-provided reference files.
+- User-provided images and footage.
+
+Default output format: 16:9, 1920×1080, MP4.
+
+## 4.3 Production Controls
+
+During production, show:
+
+- Current production stage.
+- Current chapter.
+- Current scene.
+- Progress percentage.
+- Completed scenes.
+- Pending scenes.
+- Failed scenes.
+- Estimated remaining work only when a meaningful estimate is available.
+- CPU, RAM, GPU, and storage usage.
+
+Controls:
+
+- Pause.
+- Resume.
+- Cancel.
+- Retry failed task.
+- Regenerate current scene.
+- Preview generated scenes.
+- Open project folder.
+
+Production must be recoverable after application restarts.
+
+## 4.4 Video Review
+
+Before final export, provide:
+
+- Chapter list.
+- Scene previews.
+- Script review.
+- Subtitle preview.
+- Voice preview.
+- Regenerate scene option.
+- Export settings.
+
+The user should be able to regenerate one scene without regenerating the entire video.
+
+---
+
+# 5. MULTI-AGENT ARCHITECTURE
+
+Implement independent agents with clearly defined responsibilities.
+
+## Agent 1: Prompt Understanding Agent
+
+Responsibilities:
+
+- Interpret the user's idea.
+- Identify the subject.
+- Determine the intended audience.
+- Identify the required video format.
+- Understand the desired duration.
+- Determine narration language.
+- Identify potentially sensitive or controversial topics.
+- Produce a structured project configuration.
+
+Output: `VideoProjectPlan`.
+
+## Agent 2: Research Agent
+
+Responsibilities:
+
+- Gather information when research mode is enabled.
+- Organize relevant information.
+- Identify important dates, names, facts, and concepts.
+- Separate verified information from uncertain claims.
+- Produce source references for factual claims.
+- Identify information that needs further verification.
+
+Research sources should be configurable.
+
+When no online research source is enabled, the agent must clearly distinguish model-generated background knowledge from researched facts.
+
+Do not invent citations or claim that research was performed when it was not.
+
+## Agent 3: Scriptwriting Agent
+
+Responsibilities:
+
+- Create a complete long-form script.
+- Write an engaging introduction.
+- Create chapter transitions.
+- Develop detailed explanations.
+- Maintain consistent tone.
+- Avoid unnecessary repetition.
+- Produce a satisfying conclusion.
+- Respect the selected narration language.
+
+The script must be long enough to reach the requested duration.
+
+Use a configurable speaking-rate target rather than fixed word counts.
+
+Initial defaults:
+
+- Normal narration: approximately 130–155 words per minute.
+- Slower documentary narration: approximately 115–140 words per minute.
+
+For a 30-minute video, this typically means approximately 3,450–4,650 spoken words.
+
+The actual target must be calculated from the chosen narration rate and language.
+
+## Agent 4: Storyboard Agent
+
+Responsibilities:
+
+- Divide the script into chapters.
+- Divide chapters into scenes.
+- Create a visual description for each scene.
+- Determine the visual asset type.
+- Define transitions.
+- Define scene duration.
+- Create prompts for image or video generation.
+- Maintain visual continuity.
+
+Every scene must reference the script section it illustrates.
+
+## Agent 5: Visual Production Agent
+
+Responsibilities:
+
+Generate or retrieve scene visuals.
+
+Supported visual methods:
+
+1. Local AI image generation.
+2. Local AI video generation.
+3. Motion graphics.
+4. Animated charts and diagrams.
+5. User-provided assets.
+6. Licensed local stock footage.
+
+The visual engine should select a method based on:
+
+- Scene requirements.
+- Model availability.
+- Hardware capability.
+- Generation time.
+- Project settings.
+
+For example:
+
+A historical documentary may use cinematic AI illustrations, maps, animated timelines, and relevant licensed footage.
+
+A technology explainer may use diagrams, generated illustrations, animated text, and screen-style visuals.
+
+A storytelling video may use sequential character and environment illustrations with motion effects.
+
+## Agent 6: Voice Production Agent
+
+Responsibilities:
+
+- Convert narration into audio.
+- Support multilingual narration.
+- Generate audio chapter by chapter.
+- Split long scripts into manageable chunks.
+- Maintain consistent voice characteristics.
+- Normalize audio.
+- Handle pronunciation dictionaries.
+- Retry failed audio generation.
+- Generate audio timing metadata.
+
+Voice model selection must be configurable.
+
+The engine should support adapters for local TTS models.
+
+Potential model families to evaluate:
+
+- Piper.
+- Coqui XTTS.
+- Kokoro.
+- Other compatible local multilingual TTS models.
+
+Do not assume every model supports every language or dialect.
+
+The application must check model capabilities before starting production.
+
+For Arabic, test Arabic text handling, pronunciation, and right-to-left subtitle rendering.
+
+## Agent 7: Editing Agent
+
+Responsibilities:
+
+- Combine narration and visuals.
+- Synchronize visuals with spoken content.
+- Apply camera movement.
+- Create subtitles.
+- Add transitions.
+- Apply background music where appropriate.
+- Normalize audio.
+- Apply consistent visual treatment.
+- Create chapter title cards.
+- Maintain scene continuity.
+
+Editing profiles should include:
+
+- Cinematic documentary.
+- Educational explainer.
+- Storytelling.
+- Motion graphics.
+- Historical documentary.
+- News explainer.
+- Minimalist.
+- Automatic.
+
+Use the style chosen by the Prompt Understanding Agent.
+
+## Agent 8: Quality Control Agent
+
+Responsibilities:
+
+- Validate every generated asset.
+- Check audio duration.
+- Check visual duration.
+- Check subtitle synchronization.
+- Detect missing scenes.
+- Detect silent narration.
+- Detect black frames.
+- Detect corrupted video files.
+- Check output dimensions.
+- Check chapter ordering.
+- Check scene transitions.
+- Verify the final duration.
+
+The quality agent should retry fixable errors.
+
+If an issue cannot be repaired automatically, mark the affected scene for user review.
+
+## Agent 9: Export Agent
+
+Responsibilities:
+
+- Render the final video.
+- Generate subtitles.
+- Generate a thumbnail.
+- Generate title suggestions.
+- Generate description.
+- Generate chapter timestamps.
+- Generate tags and keywords.
+- Save all project assets.
+
+Export formats:
+
+- MP4 / H.264 / AAC.
+- SRT subtitles.
+- VTT subtitles.
+- PNG thumbnail.
+- JSON metadata.
+- Markdown script.
+
+---
+
+# 6. TECHNICAL STACK
+
+Use a Python-first architecture.
+
+## Core technologies
+
+| Component | Technology |
+|---|---|
+| Language | Python 3.11+ |
+| Local UI | Streamlit |
+| Application orchestration | Python |
+| Background processing | Persistent job queue |
+| Database | SQLite |
+| Data validation | Pydantic |
+| Local LLM runtime | Ollama |
+| Video processing | FFmpeg / FFprobe |
+| Audio processing | FFmpeg, librosa where useful |
+| Speech-to-text | faster-whisper, optional |
+| Image generation | ComfyUI |
+| Video generation | ComfyUI-compatible local models |
+| Text-to-speech | Configurable local TTS adapters |
+| Motion graphics | FFmpeg / MoviePy where appropriate |
+| Scene detection | PySceneDetect |
+| Logging | Python logging |
+| Testing | pytest |
+
+Avoid introducing cloud infrastructure.
+
+Do not require MongoDB, Redis, Kubernetes, Vercel, or a remote backend.
+
+## Local LLM
+
+Use Ollama as the default local LLM interface.
+
+Candidate model families:
+
+- Qwen Instruct.
+- Llama Instruct.
+- Other compatible local instruction models.
+
+The model must be selected according to available RAM, CPU, GPU, and context length.
+
+Do not hardcode a model name throughout the application.
+
+Create a model configuration layer.
+
+## Image generation
+
+Use ComfyUI as the local image-generation integration.
+
+The application should:
+
+- Detect whether ComfyUI is available.
+- Check installed workflows and models.
+- Submit image-generation jobs.
+- Monitor job status.
+- Download or copy generated assets into the project.
+- Handle failed jobs.
+- Allow a fallback visual method.
+
+Do not assume ComfyUI has a model installed merely because it is running.
+
+## Video generation
+
+Video-generation support must be optional and modular.
+
+Evaluate locally runnable models according to hardware requirements.
+
+The MVP should work without a video-generation model by combining images, motion graphics, and FFmpeg effects.
+
+## TTS
+
+Create a unified TTS adapter interface.
+
+Each provider should declare:
+
+- Supported languages.
+- Supported voices.
+- GPU requirements.
+- CPU support.
+- Model location.
+- License information.
+- Maximum recommended text chunk size.
+
+The system must use only locally installed models in local-only mode.
+
+---
+
+# 7. HARDWARE ADAPTATION
+
+The system must detect:
+
+- CPU model and core count.
+- Total RAM.
+- Available RAM.
+- GPU model.
+- VRAM.
+- Available disk space.
+- Installed AI runtimes.
+
+Create three execution profiles.
+
+### CPU profile
+
+- Local LLM using a suitably small quantized model.
+- CPU-compatible TTS.
+- Low-resolution image generation where feasible.
+- FFmpeg-based motion graphics.
+- No assumption of practical local video diffusion.
+
+### GPU profile
+
+- GPU-accelerated LLM.
+- GPU image generation.
+- GPU TTS where supported.
+- Optional video generation.
+- Faster rendering.
+
+### High-performance profile
+
+- Larger local models.
+- Higher-resolution visuals.
+- More complex video generation.
+- Parallel scene generation within memory limits.
+
+The system should adapt settings automatically but allow manual overrides.
+
+Important: long videos may take many hours or longer on modest hardware. Never block the UI while a generation job is running.
+
+---
+
+# 8. LONG-FORM VIDEO PRODUCTION ENGINE
+
+This is one of the most important parts of the application.
+
+Never generate the entire video as one task.
+
+Use a hierarchical production structure:
+
+Project → Chapters → Scenes → Assets → Final Render.
+
+Example for a 35-minute documentary:
+
+- Chapter 1: Introduction — 3 minutes.
+- Chapter 2: Historical background — 6 minutes.
+- Chapter 3: Major developments — 8 minutes.
+- Chapter 4: Turning points — 7 minutes.
+- Chapter 5: Modern implications — 7 minutes.
+- Chapter 6: Conclusion — 4 minutes.
+
+Each chapter contains multiple scenes.
+
+A scene may contain:
+
+- Narration text.
+- Audio asset.
+- Visual asset.
+- Subtitle file.
+- Start and end time.
+- Transition configuration.
+- Editing profile.
+- Quality status.
+
+## Production sequence
+
+1. Generate project plan.
+2. Generate research notes if enabled.
+3. Generate complete script.
+4. Calculate target duration.
+5. Divide script into chapters.
+6. Generate storyboard.
+7. Generate narration audio.
+8. Generate scene visuals.
+9. Create scene-level subtitles.
+10. Render individual scenes.
+11. Assemble chapters.
+12. Assemble final video.
+13. Perform quality checks.
+14. Export final package.
+
+The system should generate independent scenes concurrently only when hardware capacity allows it.
+
+Do not overwhelm the computer with multiple heavy AI models.
+
+---
+
+# 9. PROJECT DATA MODEL
+
+Use SQLite.
+
+Main entities:
+
+### Project
+
+- id
+- title
+- prompt
+- language
+- target_duration
+- aspect_ratio
+- resolution
+- visual_style
+- narration_voice
+- status
+- created_at
+- updated_at
+- output_path
+
+### Chapter
+
+- id
+- project_id
+- title
+- description
+- order_index
+- estimated_duration
+- actual_duration
+- status
+
+### Scene
+
+- id
+- chapter_id
+- title
+- script_text
+- visual_prompt
+- visual_type
+- narration_path
+- visual_path
+- subtitle_path
+- duration
+- order_index
+- status
+- retry_count
+
+### Asset
+
+- id
+- project_id
+- scene_id
+- asset_type
+- file_path
+- metadata
+- created_at
+
+### Job
+
+- id
+- project_id
+- chapter_id
+- scene_id
+- job_type
+- status
+- progress
+- error_message
+- created_at
+- updated_at
+
+### ModelConfiguration
+
+- id
+- provider
+- model_name
+- model_path
+- supported_languages
+- device
+- configuration_json
+- enabled
+
+---
+
+# 10. PROJECT STRUCTURE
+
+Create this structure:
+
+```text
+ai-long-form-video-studio/
+│
+├── app.py
+├── requirements.txt
+├── README.md
+├── context.md
+├── .env.example
+├── config/
+│   ├── settings.py
+│   ├── models.yaml
+│   ├── languages.yaml
+│   └── production_profiles.yaml
+│
+├── ui/
+│   ├── dashboard.py
+│   ├── create_video.py
+│   ├── project_view.py
+│   ├── video_library.py
+│   ├── settings.py
+│   └── components/
+│
+├── agents/
+│   ├── orchestrator.py
+│   ├── prompt_agent.py
+│   ├── research_agent.py
+│   ├── script_agent.py
+│   ├── storyboard_agent.py
+│   ├── visual_agent.py
+│   ├── voice_agent.py
+│   ├── editing_agent.py
+│   ├── quality_agent.py
+│   └── export_agent.py
+│
+├── providers/
+│   ├── llm/
+│   │   ├── base.py
+│   │   └── ollama_provider.py
+│   ├── image/
+│   │   ├── base.py
+│   │   └── comfyui_provider.py
+│   ├── video/
+│   │   └── base.py
+│   └── tts/
+│       ├── base.py
+│       ├── piper_provider.py
+│       ├── xtts_provider.py
+│       └── kokoro_provider.py
+│
+├── core/
+│   ├── project_manager.py
+│   ├── job_manager.py
+│   ├── hardware_detector.py
+│   ├── model_manager.py
+│   ├── language_manager.py
+│   ├── asset_manager.py
+│   └── recovery_manager.py
+│
+├── processing/
+│   ├── script_chunker.py
+│   ├── audio_processor.py
+│   ├── subtitle_generator.py
+│   ├── scene_renderer.py
+│   ├── chapter_renderer.py
+│   ├── video_assembler.py
+│   ├── thumbnail_generator.py
+│   └── media_validator.py
+│
+├── database/
+│   ├── db.py
+│   ├── models.py
+│   └── repositories/
+│
+├── schemas/
+│   ├── project.py
+│   ├── chapter.py
+│   ├── scene.py
+│   ├── storyboard.py
+│   └── jobs.py
+│
+├── prompts/
+│   ├── prompt_analysis.md
+│   ├── research.md
+│   ├── scriptwriting.md
+│   ├── storyboard.md
+│   ├── visual_generation.md
+│   └── quality_control.md
+│
+├── storage/
+│   ├── projects/
+│   ├── models/
+│   ├── cache/
+│   ├── temp/
+│   └── exports/
+│
+├── tests/
+│   ├── test_projects.py
+│   ├── test_script_generation.py
+│   ├── test_storyboard.py
+│   ├── test_tts.py
+│   ├── test_rendering.py
+│   └── test_recovery.py
+│
+└── scripts/
+    ├── setup_windows.ps1
+    ├── check_environment.py
+    └── install_dependencies.ps1
+```
+
+---
+
+# 11. JOB MANAGEMENT AND RECOVERY
+
+A long-form production can run for hours.
+
+The application must therefore implement persistent job management.
+
+Requirements:
+
+- Every generation task has a unique ID.
+- Every task has a status.
+- Progress is saved to SQLite.
+- Each generated asset is saved immediately.
+- Failed tasks can be retried.
+- Completed tasks must not be unnecessarily repeated.
+- Application restarts must not lose project state.
+- Cancellation must not corrupt existing files.
+- Temporary files must be cleaned safely.
+- Job execution must be separate from the Streamlit UI thread.
+
+Possible statuses:
+
+- pending
+- running
+- completed
+- failed
+- paused
+- cancelled
+- needs_review
+
+Use a simple SQLite-backed worker system for the MVP.
+
+Avoid unnecessary distributed queue infrastructure.
+
+---
+
+# 12. QUALITY REQUIREMENTS
+
+## Script
+
+- The script matches the requested topic.
+- The script reaches the requested duration within a configurable tolerance.
+- The narration language is consistent.
+- Chapters have logical transitions.
+- No excessive repetition.
+- Research claims are not presented as verified without evidence.
+
+## Voice
+
+- Audio is present.
+- Audio is understandable.
+- No missing chunks.
+- Voice characteristics remain consistent.
+- Narration matches the selected language.
+- Audio and subtitles are synchronized.
+
+## Visuals
+
+- Every scene has a valid visual.
+- Visuals are relevant to the narration.
+- No broken or corrupted files.
+- Scene durations are correct.
+- Aspect ratio is consistent.
+
+## Final video
+
+- Correct resolution.
+- Correct aspect ratio.
+- Correct audio codec.
+- Correct video codec.
+- No missing chapters.
+- No accidental black gaps.
+- No unexpected silence.
+- Final duration is close to the requested duration.
+
+A quality report should be saved for every exported project.
+
+---
+
+# 13. SECURITY AND COPYRIGHT
+
+- Keep the application local by default.
+- Do not upload private project files without explicit user permission.
+- Never collect browser cookies or session credentials.
+- Use authorized research sources.
+- Use properly licensed music, footage, and model assets.
+- Track the license and source of external assets.
+- Do not present generated historical or realistic scenes as genuine archival footage.
+- Allow the user to provide their own assets.
+- Do not use a voice-cloning model to imitate a real person without appropriate permission.
+
+---
+
+# 14. DEVELOPMENT ROADMAP
+
+## Phase 1 — Application foundation
+
+- Windows setup.
+- Hardware detection.
+- Streamlit dashboard.
+- SQLite database.
+- Project creation.
+- Project storage.
+- Persistent job management.
+
+Deliverable: user can create and manage video projects.
+
+## Phase 2 — AI script generation
+
+- Ollama integration.
+- Prompt understanding.
+- Script generation.
+- Chapter generation.
+- Duration estimation.
+- Script editing and saving.
+
+Deliverable: complete long-form script from a single idea.
+
+## Phase 3 — Multilingual narration
+
+- TTS provider interface.
+- Language detection.
+- Voice selection.
+- Chunked narration.
+- Audio normalization.
+- Subtitle generation.
+
+Deliverable: complete narrated video audio.
+
+## Phase 4 — Visual production
+
+- ComfyUI integration.
+- Image generation.
+- Visual prompts.
+- Motion graphics.
+- Scene-level asset management.
+- Optional video-generation provider.
+
+Deliverable: complete scene visuals.
+
+## Phase 5 — Automated editing
+
+- Scene rendering.
+- Audio synchronization.
+- Subtitles.
+- Transitions.
+- Background music.
+- Chapter assembly.
+- Final video rendering.
+
+Deliverable: complete long-form MP4.
+
+## Phase 6 — Quality and recovery
+
+- Automatic quality checks.
+- Scene regeneration.
+- Job recovery.
+- Failed-task retries.
+- Final project review.
+
+Deliverable: reliable production workflow.
+
+## Phase 7 — Export and polish
+
+- MP4 export.
+- Thumbnail generation.
+- Metadata generation.
+- Subtitle export.
+- Project packaging.
+- UI improvements.
+
+Deliverable: complete production-ready MVP.
+
+---
+
+# 15. MVP ACCEPTANCE CRITERIA
+
+The first working MVP is successful when the following test passes:
+
+**Input:**
+
+"Create a 30-minute documentary about the evolution of artificial intelligence."
+
+Language: English.
+
+Style: Automatic.
+
+Resolution: 1080p target, with a supported lower-resolution fallback.
+
+**Expected output:**
+
+1. A complete script.
+2. A chapter structure.
+3. A storyboard.
+4. Narration audio covering the full script.
+5. Relevant scene visuals.
+6. Synchronized subtitles.
+7. A complete assembled MP4.
+8. A thumbnail.
+9. Title and description.
+10. A production report.
+
+The system must be able to pause, resume, and recover from a restart.
+
+It must not claim success if the video is incomplete.
+
+A 30-minute video should be produced in its entirety, not as a short sample.
+
+---
+
+# 16. DEVELOPMENT RULES FOR CLAUDE CODE
+
+Follow these rules throughout implementation:
+
+1. Build working functionality, not just placeholder interfaces.
+2. Implement modular providers for every AI model category.
+3. Never hardcode model paths.
+4. Never hardcode one narration language.
+5. Check model availability before starting production.
+6. Keep CPU support in mind.
+7. Avoid unnecessary GPU requirements.
+8. Make long-running jobs asynchronous.
+9. Save progress after every important task.
+10. Use Pydantic validation for agent outputs.
+11. Validate generated JSON before processing it.
+12. Use FFmpeg for reliable media rendering.
+13. Use SQLite as the single source of truth for project status.
+14. Never delete completed assets when retrying a scene.
+15. Write automated tests for important components.
+16. Provide useful logs and actionable error messages.
+17. Keep the UI responsive.
+18. Use configuration files instead of hardcoded settings.
+19. Implement a graceful fallback when a model is unavailable.
+20. Never pretend an unsupported model or feature is working.
+
+## Implementation strategy
+
+Do not attempt to build all agents simultaneously.
+
+Start with the complete pipeline using a small test video.
+
+Then progressively introduce long-form scripts, multilingual narration, visual generation, and advanced editing.
+
+Every phase must leave the application runnable.
+
+---
+
+# 17. FINAL PRODUCT DEFINITION
+
+AI Long-Form Video Studio is a local-first, multilingual AI production application that converts user ideas into complete long-form videos.
+
+The user provides a prompt.
+
+The application handles planning, scripting, storyboarding, narration, visuals, editing, subtitles, quality checks, and export.
+
+The final product should feel like having a personal AI video-production team operating on the user's computer.
+
+**Priority:** maximum automation, reliable long-form production, modular AI models, local execution, and minimal recurring cost.

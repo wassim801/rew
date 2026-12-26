@@ -1,11 +1,13 @@
 import {
   BrainCircuit,
+  Film,
   FolderOutput,
   LayoutDashboard,
   PlusSquare,
   Scissors,
   Settings,
   Sparkles,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import React from 'react';
@@ -13,6 +15,8 @@ import React from 'react';
 export type StudioPage =
   | 'dashboard'
   | 'new-video'
+  | 'long-form'
+  | 'growth-hub'
   | 'analysis'
   | 'highlights'
   | 'editor'
@@ -37,7 +41,9 @@ const NAV_ITEMS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'new-video', label: 'New Video', icon: PlusSquare },
+  { id: 'new-video', label: 'New Short Clip', icon: PlusSquare },
+  { id: 'long-form', label: 'Long-Form Studio', icon: Film },
+  { id: 'growth-hub', label: 'Growth & Strategy', icon: TrendingUp },
   { id: 'analysis', label: 'AI Content Analysis', icon: BrainCircuit },
   { id: 'highlights', label: 'AI Highlights', icon: Sparkles },
   { id: 'editor', label: 'Clip Preview & Editor', icon: Scissors },

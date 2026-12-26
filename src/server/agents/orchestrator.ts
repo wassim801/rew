@@ -164,7 +164,8 @@ export async function runYouTubePipeline(params: {
         'Analyzing topics, speaker context, and multi-label content categories...'
       );
 
-      const project = store.getProjectInternal(projectId)!;
+      const project = store.getProjectInternal(projectId);
+      if (!project) return;
       const analysis = await analyzeVideoContent({
         projectId,
         title: project.title,
@@ -194,6 +195,7 @@ export async function runYouTubePipeline(params: {
         settings,
       });
 
+      if (!store.getProjectInternal(projectId)) return;
       store.replaceProjectHighlights(projectId, highlights);
 
       store.updateProjectStage(
@@ -395,6 +397,7 @@ export async function runProjectPipeline(projectId: string): Promise<void> {
           scenes: mergedScenes,
         });
 
+        if (!store.getProjectInternal(projectId)) return;
         store.replaceProjectHighlights(projectId, highlights);
 
         store.updateProjectStage(
@@ -559,6 +562,7 @@ export async function runProjectPipeline(projectId: string): Promise<void> {
         sourcePath: project.sourcePath,
       });
 
+      if (!store.getProjectInternal(projectId)) return;
       store.replaceProjectHighlights(projectId, highlights);
 
       store.updateProjectStage(

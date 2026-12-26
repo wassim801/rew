@@ -238,7 +238,10 @@ export function DashboardPage({
                             <div>{proj.analysis.primaryCategoryName}</div>
                             {proj.analysis.secondaryCategories.length > 0 && (
                               <div className="mt-0.5 text-xs text-slate-400">
-                                + {proj.analysis.secondaryCategories.map((c) => c.categoryName).join(', ')}
+                                +{' '}
+                                {Array.from(
+                                  new Set(proj.analysis.secondaryCategories.map((c) => c.categoryName))
+                                ).join(', ')}
                               </div>
                             )}
                           </div>
@@ -319,7 +322,7 @@ export function DashboardPage({
       </section>
 
       {/* Quick Links */}
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid gap-4 md:grid-cols-3">
         <button
           type="button"
           onClick={() => onNavigate('editor')}
@@ -328,7 +331,21 @@ export function DashboardPage({
           <div>
             <p className="text-sm font-semibold text-slate-100">Clip Preview & Adaptive Editor</p>
             <p className="mt-1 text-xs text-slate-400">
-              Fine-tune trim boundaries, switch 8 editing profiles, inspect Quality Control checks, and render 1080×1920 MP4s.
+              Fine-tune trim boundaries, EDL dead-air cuts, QC checks, and render 1080×1920 MP4s.
+            </p>
+          </div>
+          <ArrowRight className="h-5 w-5 shrink-0 text-slate-400" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('growth-hub')}
+          className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#111827] p-5 text-left transition-colors hover:border-slate-700 hover:bg-slate-900"
+        >
+          <div>
+            <p className="text-sm font-semibold text-slate-100">YouTube Growth & Strategy Hub</p>
+            <p className="mt-1 text-xs text-slate-400">
+              Retention analyzer, niche outliers, 21-hook scripts, comments, and focused channel audits.
             </p>
           </div>
           <ArrowRight className="h-5 w-5 shrink-0 text-slate-400" />
@@ -340,9 +357,9 @@ export function DashboardPage({
           className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#111827] p-5 text-left transition-colors hover:border-slate-700 hover:bg-slate-900"
         >
           <div>
-            <p className="text-sm font-semibold text-slate-100">Export Library & Platform Copy</p>
+            <p className="text-sm font-semibold text-slate-100">Export Library & Reports</p>
             <p className="mt-1 text-xs text-slate-400">
-              Browse clips organized by project and category with TikTok, Reels, and Shorts metadata JSON.
+              Browse exported MP4s, SEO packs, and downloadable Production Reports by project.
             </p>
           </div>
           <FolderOutput className="h-5 w-5 shrink-0 text-slate-400" />

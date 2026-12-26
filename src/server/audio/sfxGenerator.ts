@@ -7,10 +7,11 @@ import type {
   SfxMode,
   TransitionStyle,
 } from '../../types/studio';
-import { DATA_ROOT } from '../db';
+import { extractDeterministicBriefSignals } from '../../utils/briefSignals';
+import { DATA_ROOT, store } from '../db';
 
 const SFX_CACHE_DIR = path.join(DATA_ROOT, 'sfx_cache');
-const SFX_VERSION = 'v1';
+const SFX_VERSION = 'v2';
 const SAMPLE_RATE = 44100;
 
 export type ResolvedSfxMode = Exclude<SfxMode, 'auto'>;
@@ -36,23 +37,26 @@ export function resolveHighlightSfxMode(
   highlight: Pick<HighlightRecord, 'sfxMode' | 'editingProfile' | 'categoryId'>,
   brief?: string
 ): ResolvedSfxMode {
+  const signals = extractDeterministicBriefSignals(brief);
+  if (signals.preferredSfxMode === 'none') {
+    if (!highlight.sfxMode || highlight.sfxMode === 'auto' || highlight.sfxMode === 'none') {
+      return 'none';
+    }
+  }
+
   if (highlight.sfxMode && highlight.sfxMode !== 'auto') {
     return highlight.sfxMode;
   }
 
-  const lowerBrief = (brief || '').toLowerCase();
-  if (
-    /\b(no sound effects|no sfx|without sound effects|voice only|raw audio only|sans bruitage|sans effets sonores)\b/.test(
-      lowerBrief
-    )
-  ) {
-    return 'none';
+  if (signals.preferredSfxMode && signals.preferredSfxMode !== 'auto') {
+    return signals.preferredSfxMode;
   }
 
-  if (/\b(holiday|santa|gift|sweet|fun|comedy|playful|viral|tiktok|reels|memes?)\b/.test(lowerBrief)) {
+  const lowerBrief = (brief || '').toLowerCase();
+  if (/\b(holiday|santa|gift|sweet|comedy|playful sfx|memes? sfx)\b/.test(lowerBrief)) {
     return 'playful-viral';
   }
-  if (/\b(shock|drama|dramatic|twist|cinematic|reveal|mystery|intense)\b/.test(lowerBrief)) {
+  if (/\b(shock|drama|dramatic|twist|reveal|mystery|intense)\b/.test(lowerBrief)) {
     return 'dramatic-impact';
   }
 
@@ -522,17 +526,27 @@ export function inferSceneSfxCue(params: {
   return avoidRepeat(picked, previousCue, mode, seedIdx);
 }
 
+export function resolveCustomSfxPath(customSfxId?: string | null): string | null {
+  if (!customSfxId) return null;
+  const asset = store.getAudioAssetInternal(customSfxId);
+  if (asset && asset.kind === 'sfx' && fs.existsSync(asset.filePath)) {
+    return asset.filePath;
+  }
+  return null;
+}
+
 export async function renderCompositeSfxTrack(params: {
   clipDuration: number;
   events: SfxEvent[];
   outWavPath: string;
+  customSfxPath?: string | null;
 }): Promise<string | null> {
-  const { clipDuration, events, outWavPath } = params;
+  const { clipDuration, events, outWavPath, customSfxPath } = params;
   if (events.length === 0 || clipDuration <= 0.5) {
     return null;
   }
 
-  // Sort chronologically, enforce >= 1.45s minimum gap and zero back-to-back duplicate cue types
+  // Sort chronologically, enforce >= 1.35s minimum gap and zero back-to-back duplicate cue types
   const sorted = [...events]
     .filter((e) => e.timeSec >= 0 && e.timeSec < clipDuration - 0.15)
     .sort((a, b) => a.timeSec - b.timeSec);
@@ -541,12 +555,12 @@ export async function renderCompositeSfxTrack(params: {
   let lastTime = -10;
   let lastCue: SfxCueType | null = null;
   for (const ev of sorted) {
-    if (ev.timeSec - lastTime < 1.45) continue;
-    if (ev.cue === lastCue) continue;
+    if (ev.timeSec - lastTime < 1.35) continue;
+    if (ev.cue === lastCue && !customSfxPath) continue;
     filtered.push(ev);
     lastTime = ev.timeSec;
     lastCue = ev.cue;
-    if (filtered.length >= 6) break;
+    if (filtered.length >= 7) break;
   }
 
   if (filtered.length === 0) return null;
@@ -555,16 +569,35 @@ export async function renderCompositeSfxTrack(params: {
   const mixL = new Float32Array(totalSamples);
   const mixR = new Float32Array(totalSamples);
 
+  let customData: { left: Float32Array; right: Float32Array } | null = null;
+  if (customSfxPath && fs.existsSync(customSfxPath)) {
+    try {
+      const loadedCustom = readStereoWavSamples(customSfxPath);
+      if (loadedCustom.left.length > 0) {
+        // Trim custom SFX overlay to at most 2.2s cleanly
+        const maxLen = Math.min(loadedCustom.left.length, Math.floor(2.2 * SAMPLE_RATE));
+        customData = {
+          left: loadedCustom.left.subarray(0, maxLen),
+          right: loadedCustom.right.subarray(0, maxLen),
+        };
+      }
+    } catch {
+      customData = null;
+    }
+  }
+
   const loaded = new Map<SfxCueType, { left: Float32Array; right: Float32Array }>();
-  for (const ev of filtered) {
-    let sfxData = loaded.get(ev.cue);
+  for (let idx = 0; idx < filtered.length; idx++) {
+    const ev = filtered[idx];
+    const useCustom = Boolean(customData && (idx === 0 || idx % 2 === 0));
+    let sfxData = useCustom && customData ? customData : loaded.get(ev.cue);
     if (!sfxData) {
       const wavPath = await ensureSfxCue(ev.cue);
       sfxData = readStereoWavSamples(wavPath);
       loaded.set(ev.cue, sfxData);
     }
     const startIdx = Math.max(0, Math.floor(ev.timeSec * SAMPLE_RATE));
-    const gain = ev.gain ?? 0.72;
+    const gain = ev.gain ?? 0.74;
     const len = Math.min(sfxData.left.length, totalSamples - startIdx);
     for (let i = 0; i < len; i++) {
       mixL[startIdx + i] += sfxData.left[i] * gain;

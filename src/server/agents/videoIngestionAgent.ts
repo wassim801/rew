@@ -34,6 +34,8 @@ export async function probeVideoMetadata(filePath: string): Promise<VideoMetadat
       width?: number;
       height?: number;
       r_frame_rate?: string;
+      tags?: { rotate?: string };
+      side_data_list?: Array<{ rotation?: number }>;
     }>;
   };
 
@@ -52,12 +54,21 @@ export async function probeVideoMetadata(filePath: string): Promise<VideoMetadat
     }
   }
 
+  let rawWidth = Number(videoStream.width ?? 1920);
+  let rawHeight = Number(videoStream.height ?? 1080);
+  const tagRot = Number(videoStream.tags?.rotate ?? 0);
+  const sideRot = Number(videoStream.side_data_list?.find((d) => typeof d.rotation === 'number')?.rotation ?? 0);
+  const effectiveRot = Math.abs(Math.round(sideRot || tagRot || 0)) % 360;
+  if (effectiveRot === 90 || effectiveRot === 270) {
+    [rawWidth, rawHeight] = [rawHeight, rawWidth];
+  }
+
   const stat = fs.statSync(filePath);
 
   return {
     duration: Number(Number(parsed.format?.duration ?? 0).toFixed(2)),
-    width: Number(videoStream.width ?? 1920),
-    height: Number(videoStream.height ?? 1080),
+    width: rawWidth,
+    height: rawHeight,
     fps,
     videoCodec: String(videoStream.codec_name ?? 'unknown'),
     audioCodec: audioStream?.codec_name ? String(audioStream.codec_name) : null,

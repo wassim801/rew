@@ -13,7 +13,9 @@ interface TopBarProps {
 
 const PAGE_TITLES: Record<StudioPage, string> = {
   dashboard: 'Studio / Dashboard',
-  'new-video': 'Studio / New Video',
+  'new-video': 'Studio / New Short Clip',
+  'long-form': 'Studio / Long-Form AI Video Studio',
+  'growth-hub': 'Studio / YouTube Growth & Strategy Hub',
   analysis: 'Studio / AI Content Analysis',
   highlights: 'Studio / AI Highlights',
   editor: 'Studio / Clip Preview & Editor',

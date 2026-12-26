@@ -1,4 +1,4 @@
-import type { ProjectRecord } from '../types/studio';
+import type { ProjectLogoConfig, ProjectRecord } from '../types/studio';
 
 const CHUNK_SIZE_BYTES = 14 * 1024 * 1024; // 14 MB chunks stay safely under 32 MB proxy limits with fewer round trips
 const UPLOAD_CONCURRENCY = 4; // 4 parallel chunk streams maximize residential/fiber upload throughput
@@ -82,9 +82,10 @@ async function runChunkedUploadCore(params: {
   brief?: string;
   attachProjectId?: string;
   stageOnly?: boolean;
+  logo?: ProjectLogoConfig | null;
   onProgress?: (percent: number, stats?: UploadProgressStats) => void;
 }): Promise<{ project?: ProjectRecord; stagedFile?: StagedUploadFile }> {
-  const { file, title, brief, attachProjectId, stageOnly, onProgress } = params;
+  const { file, title, brief, attachProjectId, stageOnly, logo, onProgress } = params;
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
   const fingerprint = `${file.name}|${file.size}|${file.lastModified}|${attachProjectId || ''}|${
     stageOnly ? 'stage' : 'proj'
@@ -112,6 +113,7 @@ async function runChunkedUploadCore(params: {
       fingerprint,
       attachProjectId,
       stageOnly: Boolean(stageOnly),
+      logo: logo ?? undefined,
     }),
   });
   const initData = await parseJsonSafe(initRes);
@@ -259,6 +261,7 @@ export async function uploadVideoInChunks(params: {
   title?: string;
   brief?: string;
   attachProjectId?: string;
+  logo?: ProjectLogoConfig | null;
   onProgress?: (percent: number, stats?: UploadProgressStats) => void;
 }): Promise<ProjectRecord> {
   const res = await runChunkedUploadCore({ ...params, stageOnly: false });

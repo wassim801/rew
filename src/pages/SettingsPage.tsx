@@ -1,11 +1,20 @@
-import { Plus, Save, Trash2 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
-import type { CategoryConfig, EditingProfileId, EditingProfileSpec, StudioSettings } from '../types/studio';
+import { Music, Plus, Save, Trash2, Upload, Volume2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import type {
+  AudioAssetRecord,
+  CategoryConfig,
+  EditingProfileId,
+  EditingProfileSpec,
+  StudioSettings,
+} from '../types/studio';
 
 interface SettingsPageProps {
   settings: StudioSettings;
   builtinCategories: CategoryConfig[];
   editingProfiles: EditingProfileSpec[];
+  audioAssets: AudioAssetRecord[];
+  onUploadAudioAsset: (formData: FormData) => Promise<AudioAssetRecord>;
+  onDeleteAudioAsset: (id: string) => Promise<void>;
   onSaveSettings: (next: StudioSettings) => Promise<void>;
 }
 
@@ -13,6 +22,9 @@ export function SettingsPage({
   settings,
   builtinCategories,
   editingProfiles,
+  audioAssets,
+  onUploadAudioAsset,
+  onDeleteAudioAsset,
   onSaveSettings,
 }: SettingsPageProps) {
   const [form, setForm] = useState<StudioSettings>(settings);
@@ -24,9 +36,39 @@ export function SettingsPage({
   const [newCatStrategy, setNewCatStrategy] = useState('');
   const [newCatProfile, setNewCatProfile] = useState<EditingProfileId>('Minimal');
 
+  const [audioName, setAudioName] = useState('');
+  const [audioKind, setAudioKind] = useState<'bgm' | 'sfx'>('bgm');
+  const [audioVibe, setAudioVibe] = useState('');
+  const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [uploadingAudio, setUploadingAudio] = useState(false);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     setForm(settings);
   }, [settings]);
+
+  const handleAudioUpload = async () => {
+    if (!audioFile) return;
+    setUploadingAudio(true);
+    setAudioNotice(null);
+    try {
+      const fd = new FormData();
+      fd.append('audio', audioFile);
+      fd.append('kind', audioKind);
+      if (audioName.trim()) fd.append('name', audioName.trim());
+      if (audioVibe.trim()) fd.append('cueOrVibe', audioVibe.trim());
+      await onUploadAudioAsset(fd);
+      setAudioName('');
+      setAudioVibe('');
+      setAudioFile(null);
+      if (audioInputRef.current) audioInputRef.current.value = '';
+      setAudioNotice('Audio normalized to 44.1 kHz stereo WAV and saved to library.');
+      setTimeout(() => setAudioNotice(null), 2600);
+    } finally {
+      setUploadingAudio(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -188,19 +230,45 @@ export function SettingsPage({
                 className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
               />
             </label>
+
+            <label className="block text-xs font-medium text-slate-300">
+              Highlight Engagement CTA Text
+              <input
+                type="text"
+                maxLength={48}
+                placeholder="LIKE & SUBSCRIBE"
+                value={form.ctaOverlayText ?? 'LIKE & SUBSCRIBE'}
+                onChange={(e) => setForm({ ...form, ctaOverlayText: e.target.value })}
+                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
+              />
+            </label>
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.enableWatermarkByDefault}
-              onChange={(e) =>
-                setForm({ ...form, enableWatermarkByDefault: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-600 accent-blue-500"
-            />
-            <span>Enable watermark overlay on new renders by default</span>
-          </label>
+          <div className="flex flex-wrap gap-6">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.enableCtaOverlayByDefault !== false}
+                onChange={(e) =>
+                  setForm({ ...form, enableCtaOverlayByDefault: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-600 accent-blue-500"
+              />
+              <span>Show &ldquo;Like &amp; Subscribe&rdquo; overlay on every highlight by default</span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.enableWatermarkByDefault}
+                onChange={(e) =>
+                  setForm({ ...form, enableWatermarkByDefault: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-600 accent-blue-500"
+              />
+              <span>Enable watermark overlay on new renders by default</span>
+            </label>
+          </div>
         </section>
 
         {/* Custom Categories Configuration */}
@@ -314,6 +382,119 @@ export function SettingsPage({
           </button>
         </div>
       </form>
+
+      {/* Custom BGM & SFX Audio Library */}
+      <section className="rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-5">
+        <div>
+          <h3 className="text-base font-semibold text-slate-100">
+            Custom BGM &amp; SFX Audio Library ({audioAssets.length})
+          </h3>
+          <p className="mt-1 text-xs text-slate-400">
+            Upload your own trending music loops or sound effects (MP3, WAV, M4A, OGG, AAC). Tracks are automatically converted to 44.1 kHz WAV for tight voice-ducking and beat-synced rendering.
+          </p>
+        </div>
+
+        <div className="grid gap-4 rounded-lg border border-slate-800 bg-slate-900/50 p-4 sm:grid-cols-12 items-end">
+          <label className="block text-xs font-medium text-slate-300 sm:col-span-3">
+            Asset Type
+            <select
+              value={audioKind}
+              onChange={(e) => setAudioKind(e.target.value === 'sfx' ? 'sfx' : 'bgm')}
+              className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="bgm">Background Music (BGM Loop)</option>
+              <option value="sfx">Sound Effect (SFX Hit)</option>
+            </select>
+          </label>
+
+          <label className="block text-xs font-medium text-slate-300 sm:col-span-3">
+            Track Name
+            <input
+              type="text"
+              value={audioName}
+              onChange={(e) => setAudioName(e.target.value)}
+              placeholder={audioKind === 'bgm' ? 'e.g., Trending Phonk Loop' : 'e.g., Crisp Vine Boom'}
+              className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+            />
+          </label>
+
+          <label className="block text-xs font-medium text-slate-300 sm:col-span-4">
+            Audio File (max 25 MB)
+            <input
+              ref={audioInputRef}
+              type="file"
+              accept=".mp3,.wav,.m4a,.ogg,.aac,audio/*"
+              onChange={(e) => {
+                const f = e.target.files?.[0] ?? null;
+                setAudioFile(f);
+                if (f && !audioName.trim()) {
+                  setAudioName(f.name.replace(/\.[^.]+$/, ''));
+                }
+              }}
+              className="mt-1.5 block w-full text-xs text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-100 hover:file:bg-slate-700"
+            />
+          </label>
+
+          <div className="sm:col-span-2">
+            <button
+              type="button"
+              disabled={!audioFile || uploadingAudio}
+              onClick={handleAudioUpload}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{uploadingAudio ? 'Adding...' : 'Upload'}</span>
+            </button>
+          </div>
+        </div>
+
+        {audioNotice && <p className="text-xs font-medium text-emerald-400">{audioNotice}</p>}
+
+        {audioAssets.length === 0 ? (
+          <p className="text-xs text-slate-400">
+            No custom audio files uploaded yet. Built-in v2 studio BGM packs and crisp SFX kits remain active by default.
+          </p>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {audioAssets.map((asset) => (
+              <div
+                key={asset.id}
+                className="flex flex-col justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 p-3.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {asset.kind === 'bgm' ? (
+                        <Music className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      )}
+                      <span className="truncate text-xs font-semibold text-slate-100">
+                        {asset.name}
+                      </span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                        {asset.kind}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-slate-400">
+                      {asset.duration.toFixed(1)}s · 44.1 kHz Stereo WAV
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteAudioAsset(asset.id)}
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                    aria-label={`Delete ${asset.name}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <audio controls preload="none" src={asset.fileUrl} className="h-8 w-full" />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
